@@ -16,6 +16,7 @@ import {EmphasisMaterial} from '../materials/EmphasisMaterial.js';
 import {EdgeMaterial} from '../materials/EdgeMaterial.js';
 import {Metrics} from "../metriqs/Metriqs.js";
 import {SAO} from "../postfx/SAO.js";
+import {EDL} from "../postfx/EDL.js";
 import {CrossSections} from "../postfx/CrossSections.js";
 import {PointsMaterial} from "../materials/PointsMaterial.js";
 import {LinesMaterial} from "../materials/LinesMaterial.js";
@@ -847,6 +848,16 @@ class Scene extends Component {
          */
         this.sao = new SAO(this, {
             enabled: cfg.saoEnabled
+        });
+
+        /** Configures Eye-Dome Lighting (EDL) for this Scene.
+         * @type {EDL}
+         * @final
+         */
+        this.edl = new EDL(this, {
+            enabled: cfg.edlEnabled,
+            edlStrength: cfg.edlStrength,
+            edlRadius: cfg.edlRadius
         });
 
         /** Configures Cross Sections for this Scene.

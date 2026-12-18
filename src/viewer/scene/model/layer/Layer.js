@@ -226,6 +226,32 @@ export const getRenderers = (function() {
                                         const viewPosition = geometryParameters.attributes.position.view;
                                         vertexData.push(`vec4 ${viewPosition} = ${geometryParameters.viewMatrix} * ${worldPositionAttribute};`);
                                         vertexData.push(`vec4 ${clipPos} = ${geometryParameters.projMatrix} * ${viewPosition};`);
+                                        if (setupPoints) {
+                                            // Point budget: keep every point closer than densityDistance, and beyond it a share that falls
+                                            // with the square of the distance (so points per pixel stay roughly even), scaled by renderFraction.
+                                            // Points are kept or dropped by a hash of the vertex index, so the subsample is even and stable.
+                                            const renderFraction = programVariables.createUniform("float", "pointRenderFraction", (set) => set(pointsMaterial.renderFraction));
+                                            const densityDistance2 = programVariables.createUniform("float", "pointDensityDistance2", (set) => {
+                                                const d = pointsMaterial.densityDistance;
+                                                set(d * d);
+                                            });
+                                            [
+                                                `float pointKeep = ${renderFraction};`,
+                                                `if (${densityDistance2} > 0.0) {`,
+                                                `   pointKeep *= min(1.0, ${densityDistance2} / max(dot(${viewPosition}.xyz, ${viewPosition}.xyz), 1e-6));`,
+                                                "}",
+                                                "if (pointKeep < 1.0) {",
+                                                "   uint pointHash = uint(gl_VertexID);",
+                                                "   pointHash ^= pointHash >> 16u; pointHash *= 0x7feb352du;",
+                                                "   pointHash ^= pointHash >> 15u; pointHash *= 0x846ca68bu;",
+                                                "   pointHash ^= pointHash >> 16u;",
+                                                "   if (float(pointHash >> 8u) >= pointKeep * 16777216.0) {",
+                                                "       gl_Position = vec4(3.0, 3.0, 3.0, 1.0);", // Cull vertex
+                                                "       return;",
+                                                "   }",
+                                                "}"
+                                            ].forEach(line => vertexData.push(line));
+                                        }
                                         return vertexData;
                                     },
                                     projMatrix:                     geometryParameters.projMatrix,

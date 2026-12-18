@@ -443,6 +443,102 @@ const Renderer = function (scene, options) {
         };
     })();
 
+    const edlPostRenderer = (function() {
+        let instance = null;
+
+        const init = () => {
+            const programVariablesState = createProgramVariablesState();
+            const programVariables = programVariablesState.programVariables;
+
+            const uColorTexture = programVariables.createUniform("sampler2D", "uColorTexture");
+            const uEdlStrength  = programVariables.createUniform("float", "uEdlStrength");
+            const uEdlRadius    = programVariables.createUniform("float", "uEdlRadius");
+            const uPerspective  = programVariables.createUniform("bool", "uPerspective");
+
+            const program = SAOProgram(
+                gl,
+                "EDLPostRenderer",
+                programVariablesState,
+                (name, vUV, uViewportInv, uCameraNear, uCameraFar, getDepth) => {
+                    return `
+                        #define EDL_EPSILON 1e-6
+
+                        float getEdlLogDepth(const in float d) {
+                            float z;
+                            if (${uPerspective}) {
+                                float ndc = d * 2.0 - 1.0;
+                                z = (2.0 * ${uCameraNear} * ${uCameraFar}) / max(EDL_EPSILON, ${uCameraFar} + ${uCameraNear} - ndc * (${uCameraFar} - ${uCameraNear}));
+                            } else {
+                                z = mix(${uCameraNear}, ${uCameraFar}, d);
+                            }
+                            return log2(max(z, EDL_EPSILON));
+                        }
+
+                        vec4 ${name}() {
+                            vec4 color = texture(${uColorTexture}, ${vUV});
+                            float centerDepth = ${getDepth}(${vUV});
+                            if (centerDepth >= (1.0 - EDL_EPSILON)) {
+                                return color;
+                            }
+
+                            float centerLogZ = getEdlLogDepth(centerDepth);
+                            vec2 stepUV = ${uEdlRadius} * ${uViewportInv};
+
+                            vec2 offsets[8];
+                            offsets[0] = vec2(-1.0,  0.0);
+                            offsets[1] = vec2( 1.0,  0.0);
+                            offsets[2] = vec2( 0.0, -1.0);
+                            offsets[3] = vec2( 0.0,  1.0);
+                            offsets[4] = vec2(-0.70710678, -0.70710678);
+                            offsets[5] = vec2( 0.70710678, -0.70710678);
+                            offsets[6] = vec2(-0.70710678,  0.70710678);
+                            offsets[7] = vec2( 0.70710678,  0.70710678);
+
+                            float sum = 0.0;
+                            for (int i = 0; i < 8; i++) {
+                                vec2 nUV = clamp(${vUV} + offsets[i] * stepUV, vec2(0.0), vec2(1.0));
+                                float nDepth = ${getDepth}(nUV);
+                                if (nDepth < (1.0 - EDL_EPSILON)) {
+                                    float nLogZ = getEdlLogDepth(nDepth);
+                                    sum += max(0.0, centerLogZ - nLogZ);
+                                }
+                            }
+
+                            float response = sum * 0.125;
+                            float shade = exp(-response * ${uEdlStrength} * 12.0);
+                            return vec4(color.rgb * shade, color.a);
+                        }`;
+                });
+
+            return {
+                destroy: program.destroy,
+                render: (viewportSize, project, edl, colorTexture, depthTexture) => {
+                    program.bind(viewportSize, project, depthTexture);
+                    uColorTexture.setInputValue(colorTexture);
+                    uEdlStrength.setInputValue(edl.edlStrength);
+                    uEdlRadius.setInputValue(edl.edlRadius);
+                    uPerspective.setInputValue(scene.camera.projection === "perspective");
+                    program.draw();
+                }
+            };
+        };
+
+        return {
+            destroy: () => {
+                if (instance) {
+                    instance.destroy();
+                    instance = null;
+                }
+            },
+            render: (viewportSize, project, edl, colorTexture, depthTexture) => {
+                if (!instance) {
+                    instance = init();
+                }
+                instance.render(viewportSize, project, edl, colorTexture, depthTexture);
+            }
+        };
+    })();
+
     const getSceneCameraViewParams = (function() {
         let params = null; // scene.camera not defined yet
         return function() {
@@ -706,7 +802,23 @@ const Renderer = function (scene, options) {
         //
         shadowsDirty = false;
 
-        drawColor(pass, clear, occlusionTexture);
+        const edl = scene.edl;
+        if (edl && edl.possible) {
+            const size = [gl.drawingBufferWidth, gl.drawingBufferHeight];
+            const edlRenderBuffer = renderBufferManager.getRenderBuffer("edlScene", [], true);
+            edlRenderBuffer.setSize(size);
+            edlRenderBuffer.bind();
+            drawColor(pass, true, occlusionTexture);
+            edlRenderBuffer.unbind();
+
+            gl.viewport(0, 0, size[0], size[1]);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+            gl.disable(gl.CULL_FACE);
+            edlPostRenderer.render(size, scene.camera.project, edl, edlRenderBuffer.colorTextures[0], edlRenderBuffer.depthTexture);
+        } else {
+            drawColor(pass, clear, occlusionTexture);
+        }
     }
 
     function drawSAOBuffers(pass) {
@@ -1912,6 +2024,7 @@ const Renderer = function (scene, options) {
 
         saoOcclusionRenderer.destroy();
         saoDepthLimitedBlurRenderer.destroy();
+        edlPostRenderer.destroy();
 
         if (this._occlusionTester) {
             this._occlusionTester.destroy();
