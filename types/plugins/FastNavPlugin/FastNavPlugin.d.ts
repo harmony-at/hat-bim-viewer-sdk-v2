@@ -18,7 +18,7 @@ export declare type FastNavPluginConfiguration = {
   /** Whether to temporarily hide transparent objects whenever we interact with the Viewer. */
   hideTransparentObjects?: boolean;
   /** Whether to temporarily down-scale the canvas resolution whenever we interact with the Viewer. */
-  scaleCanvasResolution?: boolean;
+  scaleCanvasResolution?: boolean | "auto";
   /** The factor by which we downscale the canvas resolution whenever we interact with the Viewer. */
   scaleCanvasResolutionFactor?: number;
   /** Whether to temporarily have a delay before restoring normal rendering after we stop interacting with the Viewer. */
@@ -127,7 +127,7 @@ export declare class FastNavPlugin extends Plugin {
      *
      * @param {Boolean} scaleCanvasResolution ````true```` to scale the canvas resolution.
      */
-    set scaleCanvasResolution(value: boolean);
+    set scaleCanvasResolution(value: boolean | "auto");
 
     /**
      * Gets whether to temporarily scale the canvas resolution whenever we interact with the Viewer.
@@ -138,7 +138,7 @@ export declare class FastNavPlugin extends Plugin {
      *
      * @return {Boolean} ````true```` if scaling the canvas resolution.
      */
-    get scaleCanvasResolution(): boolean;
+    get scaleCanvasResolution(): boolean | "auto";
 
     /**
      * Sets the factor by which we temporarily scale the canvas resolution when we interact with the viewer.

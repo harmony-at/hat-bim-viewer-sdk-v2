@@ -924,6 +924,7 @@ class XKTLoaderPlugin extends Plugin {
      * all geometry instances into batches (````false````), and not use instancing to render them. A function will be called with a `{ instanceCount: <number> }` argument. Setting this ````false```` can significantly
      * improve Viewer performance for models that have excessive geometry reuse, but may also increase the amount of
      * browser and GPU memory used by the model. See [#769](https://github.com/xeokit/xeokit-sdk/issues/769) for more info.
+     * @param {Boolean} [params.navigationLOD=false] Use hardware instancing and adaptive canvas resolution for large batched IFC models.
      * @param {Boolean} [params.dtxEnabled=true] When ````true```` (default) use data textures (DTX), where appropriate, to
      * represent the returned model. Set false to always use vertex buffer objects (VBOs). Note that DTX is only applicable
      * to non-textured triangle meshes, and that VBOs are always used for meshes that have textures, line segments, or point
@@ -1159,6 +1160,17 @@ class XKTLoaderPlugin extends Plugin {
                     }
                     loadNext();
                 };
+                const configureNavigation = manifest => {
+                    if (params.navigationLOD && manifest.converterApplication === "convert-ifc-batched") {
+                        // Older manifests only report the number of input objects per part.
+                        sceneModel._navigationLOD = manifest.renderTriangles != null
+                            ? manifest.renderTriangles >= 5000000
+                            : manifest.xktFiles.length * manifest.batchSize >= 50000;
+                        if (sceneModel._navigationLOD && reuseGeometries == null) {
+                            options.reuseGeometries = () => true;
+                        }
+                    }
+                };
                 if (params.manifest) {
                     const manifestData = params.manifest;
                     const xktFiles = manifestData.xktFiles;
@@ -1166,6 +1178,7 @@ class XKTLoaderPlugin extends Plugin {
                         error(`load(): Failed to load model manifest - manifest not valid`);
                         return;
                     }
+                    configureNavigation(manifestData);
                     const metaModelFiles = manifestData.metaModelFiles;
                     if (metaModelFiles) {
                         loadJSONs(metaModelFiles, () => {
@@ -1193,6 +1206,7 @@ class XKTLoaderPlugin extends Plugin {
                             error(`load(): Failed to load model manifest - manifest not valid`);
                             return;
                         }
+                        configureNavigation(manifestData);
                         const metaModelFiles = manifestData.metaModelFiles;
                         if (metaModelFiles) {
                             loadJSONs(metaModelFiles, () => {

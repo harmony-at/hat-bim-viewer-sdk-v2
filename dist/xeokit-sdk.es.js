@@ -1,11 +1,11 @@
 /**
- * xeokit-sdk v2.6.112
- *  Commit: f86a4866a2b087cbd7a662b3c3a602f83ab17902
- *  Built: 2026-08-27T08:51:36.348Z
+ * xeokit-sdk v2.6.119
+ *  Commit: b1a6e35a30fb041c4fca9accb51ca784d1d2a817
+ *  Built: 2026-12-18T16:52:46.658Z
  */
 
 if (typeof window !== 'undefined') {
-    window.__XEOKIT__ = { version: '2.6.112', commit: 'f86a4866a2b087cbd7a662b3c3a602f83ab17902', built: '2026-08-27T08:51:36.348Z' };
+    window.__XEOKIT__ = { version: '2.6.119', commit: 'b1a6e35a30fb041c4fca9accb51ca784d1d2a817', built: '2026-12-18T16:52:46.658Z' };
 }
 
 /** @private */
@@ -10198,6 +10198,7 @@ class MarqueePickerMouseControl extends Component {
                 pageStartX = e.pageX;
                 pageStartY = e.pageY;
                 canvasStartX = e.offsetX;
+                e.offsetY;
                 marqueePicker.setMarqueeCorner1([pageStartX, pageStartY]);
                 isMouseDragging = true;
                 marqueePicker.viewer.cameraControl.pointerEnabled = false; // Disable camera rotation
@@ -10272,6 +10273,7 @@ class MarqueePickerMouseControl extends Component {
             pageEndX = e.pageX;
             pageEndY = e.pageY;
             canvasEndX = e.offsetX;
+            e.offsetY;
 
             marqueePicker.setMarqueeVisible(true);
             marqueePicker.setMarqueeCorner2([pageEndX, pageEndY]);
@@ -16179,7 +16181,7 @@ function buildGridGeometry(cfg = {}) {
     const indices = [];
     let l = 0;
 
-    for (let i = 0, k = -halfSize; i <= divisions; i++, k += step) {
+    for (let i = 0, j = 0, k = -halfSize; i <= divisions; i++, k += step) {
 
         positions.push(-halfSize);
         positions.push(0);
@@ -32146,6 +32148,32 @@ const getRenderers = (function() {
                                         const viewPosition = geometryParameters.attributes.position.view;
                                         vertexData.push(`vec4 ${viewPosition} = ${geometryParameters.viewMatrix} * ${worldPositionAttribute};`);
                                         vertexData.push(`vec4 ${clipPos} = ${geometryParameters.projMatrix} * ${viewPosition};`);
+                                        if (setupPoints) {
+                                            // Point budget: keep every point closer than densityDistance, and beyond it a share that falls
+                                            // with the square of the distance (so points per pixel stay roughly even), scaled by renderFraction.
+                                            // Points are kept or dropped by a hash of the vertex index, so the subsample is even and stable.
+                                            const renderFraction = programVariables.createUniform("float", "pointRenderFraction", (set) => set(pointsMaterial.renderFraction));
+                                            const densityDistance2 = programVariables.createUniform("float", "pointDensityDistance2", (set) => {
+                                                const d = pointsMaterial.densityDistance;
+                                                set(d * d);
+                                            });
+                                            [
+                                                `float pointKeep = ${renderFraction};`,
+                                                `if (${densityDistance2} > 0.0) {`,
+                                                `   pointKeep *= min(1.0, ${densityDistance2} / max(dot(${viewPosition}.xyz, ${viewPosition}.xyz), 1e-6));`,
+                                                "}",
+                                                "if (pointKeep < 1.0) {",
+                                                "   uint pointHash = uint(gl_VertexID);",
+                                                "   pointHash ^= pointHash >> 16u; pointHash *= 0x7feb352du;",
+                                                "   pointHash ^= pointHash >> 15u; pointHash *= 0x846ca68bu;",
+                                                "   pointHash ^= pointHash >> 16u;",
+                                                "   if (float(pointHash >> 8u) >= pointKeep * 16777216.0) {",
+                                                "       gl_Position = vec4(3.0, 3.0, 3.0, 1.0);", // Cull vertex
+                                                "       return;",
+                                                "   }",
+                                                "}"
+                                            ].forEach(line => vertexData.push(line));
+                                        }
                                         return vertexData;
                                     },
                                     projMatrix:                     geometryParameters.projMatrix,
@@ -33767,6 +33795,133 @@ const makeDTXRenderingAttributes = function(programVariables, isTriangle) {
     };
 };
 
+/**
+ * @author https://github.com/tmarti, with support from https://tribia.com/
+ * @license MIT
+ *
+ * This file takes a geometry given by { positionsCompressed, indices }, and returns
+ * equivalent { positionsCompressed, indices } arrays but which only contain unique
+ * positionsCompressed.
+ *
+ * The time is O(N logN) with the number of positionsCompressed due to a pre-sorting
+ * step, but is much more GC-friendly and actually faster than the classic O(N)
+ * approach based in keeping a hash-based LUT to identify unique positionsCompressed.
+ */
+let comparePositions = null;
+
+function compareVertex(a, b) {
+    let res;
+    for (let i = 0; i < 3; i++) {
+        if (0 !== (res = comparePositions[a * 3 + i] - comparePositions[b * 3 + i])) {
+            return res;
+        }
+    }
+    return 0;
+}
+
+let seqInit = null;
+
+function setMaxNumberOfPositions(maxPositions) {
+    if (seqInit !== null && seqInit.length >= maxPositions) {
+        return;
+    }
+    seqInit = new Uint32Array(maxPositions);
+    for (let i = 0; i < maxPositions; i++) {
+        seqInit[i] = i;
+    }
+}
+
+/**
+ * This function obtains unique positionsCompressed in the provided object
+ * .positionsCompressed array and calculates an index mapping, which is then
+ * applied to the provided object .indices and .edgeindices.
+ *
+ * The input object items are not modified, and instead new set
+ * of positionsCompressed, indices and edgeIndices with the applied optimization
+ * are returned.
+ *
+ * The algorithm, instead of being based in a hash-like LUT for
+ * identifying unique positionsCompressed, is based in pre-sorting the input
+ * positionsCompressed...
+ *
+ * (it's possible to define a _"consistent ordering"_ for the positionsCompressed
+ *  as positionsCompressed are quantized and thus not suffer from float number
+ *  comparison artifacts)
+ *
+ * ... so same positionsCompressed are adjacent in the sorted array, and then
+ * it's easy to scan linearly the sorted array. During the linear run,
+ * we will know that we found a different position because the comparison
+ * function will return != 0 between current and previous element.
+ *
+ * During this linear traversal of the array, a `unique counter` is used
+ * in order to calculate the mapping between original indices and unique
+ * indices.
+ *
+ * @param {{positionsCompressed: number[],indices: number[], edgeIndices: number[]}} mesh The input mesh to process, with `positionsCompressed`, `indices` and `edgeIndices` keys.
+ *
+ * @returns {[Uint16Array, Uint32Array, Uint32Array]} An array with 3 elements: 0 => the uniquified positionsCompressed; 1 and 2 => the remapped edges and edgeIndices arrays
+ */
+function uniquifyPositions(mesh) {
+    const _positions = mesh.positionsCompressed;
+    const _indices = mesh.indices;
+    const _edgeIndices = mesh.edgeIndices;
+
+    setMaxNumberOfPositions(_positions.length / 3);
+
+    const seq = seqInit.slice(0, _positions.length / 3);
+    const remappings = seqInit.slice(0, _positions.length / 3);
+
+    comparePositions = _positions;
+
+    seq.sort(compareVertex);
+
+    let uniqueIdx = 0;
+
+    remappings[seq[0]] = 0;
+
+    for (let i = 1, len = seq.length; i < len; i++) {
+        if (0 !== compareVertex(seq[i], seq[i - 1])) {
+            uniqueIdx++;
+        }
+        remappings[seq[i]] = uniqueIdx;
+    }
+
+    const numUniquePositions = uniqueIdx + 1;
+    const newPositions = new Uint16Array(numUniquePositions * 3);
+
+    uniqueIdx = 0;
+
+    newPositions [uniqueIdx * 3 + 0] = _positions [seq[0] * 3 + 0];
+    newPositions [uniqueIdx * 3 + 1] = _positions [seq[0] * 3 + 1];
+    newPositions [uniqueIdx * 3 + 2] = _positions [seq[0] * 3 + 2];
+
+    for (let i = 1, len = seq.length; i < len; i++) {
+        if (0 !== compareVertex(seq[i], seq[i - 1])) {
+            uniqueIdx++;
+            newPositions [uniqueIdx * 3 + 0] = _positions [seq[i] * 3 + 0];
+            newPositions [uniqueIdx * 3 + 1] = _positions [seq[i] * 3 + 1];
+            newPositions [uniqueIdx * 3 + 2] = _positions [seq[i] * 3 + 2];
+        }
+        remappings[seq[i]] = uniqueIdx;
+    }
+
+    comparePositions = null;
+
+    const newIndices = new Uint32Array(_indices.length);
+
+    for (let i = 0, len = _indices.length; i < len; i++) {
+        newIndices[i] = remappings [_indices[i]];
+    }
+
+    const newEdgeIndices = new Uint32Array(_edgeIndices.length);
+
+    for (let i = 0, len = _edgeIndices.length; i < len; i++) {
+        newEdgeIndices[i] = remappings [_edgeIndices[i]];
+    }
+
+    return [newPositions, newIndices, newEdgeIndices];
+}
+
 const translate$1 = math.mat4();
 const scale$1 = math.mat4();
 
@@ -34375,17 +34530,27 @@ class VBOLayer extends Layer {
 
         const pickColorsBuf = maybeCreateBuffer(buffer.pickColors.compileBuffer(Uint8Array), 4, gl.STATIC_DRAW, instancing);
 
+        // Flat shading needs only positions. Weld exact duplicates once, never replace the shape on zoom.
+        let geometry = instancedGeometry;
+        if (model._navigationLOD && instancing && !textureSet && !geometry.uvCompressed?.length &&
+            !geometry.colorsCompressed?.length && geometry.edgeIndices && geometry.indices?.length &&
+            (primitive === "solid" || primitive === "surface" || primitive === "triangles")) {
+            const [positionsCompressed, indices, edgeIndices] = uniquifyPositions(geometry);
+            geometry = {positionsCompressed, indices, edgeIndices};
+        }
+        // WebGL2 reserves 0xffff for primitive restart.
+        const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
         const edgeIndicesBuf = maybeCreateIndicesBuffer(instancing
-                                                        ? new Uint32Array(instancedGeometry.edgeIndices)
+                                                        ? new IndexArray(geometry.edgeIndices)
                                                         : buffer.edgeIndices.compileBuffer(Uint32Array));
 
         const indices = (instancing
-                         ? ((primitive !== "points") && instancedGeometry.indices && new Uint32Array(instancedGeometry.indices))
+                         ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
                          : buffer.indices.compileBuffer(Uint32Array));
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
 
         const positions = (instancing
-                           ? instancedGeometry.positionsCompressed
+                           ? geometry.positionsCompressed
                            : (positionsDecodeMatrix
                               ? buffer.positions.compileBuffer(Uint16Array)
                               : (quantizePositions(buffer.positions.compileBuffer(Float64Array), modelAABB, positionsDecodeMatrix = math.mat4()))));
@@ -36069,133 +36234,6 @@ function getKTX2TextureTranscoder(viewer) {
 /**
  * @author https://github.com/tmarti, with support from https://tribia.com/
  * @license MIT
- *
- * This file takes a geometry given by { positionsCompressed, indices }, and returns
- * equivalent { positionsCompressed, indices } arrays but which only contain unique
- * positionsCompressed.
- *
- * The time is O(N logN) with the number of positionsCompressed due to a pre-sorting
- * step, but is much more GC-friendly and actually faster than the classic O(N)
- * approach based in keeping a hash-based LUT to identify unique positionsCompressed.
- */
-let comparePositions = null;
-
-function compareVertex(a, b) {
-    let res;
-    for (let i = 0; i < 3; i++) {
-        if (0 !== (res = comparePositions[a * 3 + i] - comparePositions[b * 3 + i])) {
-            return res;
-        }
-    }
-    return 0;
-}
-
-let seqInit = null;
-
-function setMaxNumberOfPositions(maxPositions) {
-    if (seqInit !== null && seqInit.length >= maxPositions) {
-        return;
-    }
-    seqInit = new Uint32Array(maxPositions);
-    for (let i = 0; i < maxPositions; i++) {
-        seqInit[i] = i;
-    }
-}
-
-/**
- * This function obtains unique positionsCompressed in the provided object
- * .positionsCompressed array and calculates an index mapping, which is then
- * applied to the provided object .indices and .edgeindices.
- *
- * The input object items are not modified, and instead new set
- * of positionsCompressed, indices and edgeIndices with the applied optimization
- * are returned.
- *
- * The algorithm, instead of being based in a hash-like LUT for
- * identifying unique positionsCompressed, is based in pre-sorting the input
- * positionsCompressed...
- *
- * (it's possible to define a _"consistent ordering"_ for the positionsCompressed
- *  as positionsCompressed are quantized and thus not suffer from float number
- *  comparison artifacts)
- *
- * ... so same positionsCompressed are adjacent in the sorted array, and then
- * it's easy to scan linearly the sorted array. During the linear run,
- * we will know that we found a different position because the comparison
- * function will return != 0 between current and previous element.
- *
- * During this linear traversal of the array, a `unique counter` is used
- * in order to calculate the mapping between original indices and unique
- * indices.
- *
- * @param {{positionsCompressed: number[],indices: number[], edgeIndices: number[]}} mesh The input mesh to process, with `positionsCompressed`, `indices` and `edgeIndices` keys.
- *
- * @returns {[Uint16Array, Uint32Array, Uint32Array]} An array with 3 elements: 0 => the uniquified positionsCompressed; 1 and 2 => the remapped edges and edgeIndices arrays
- */
-function uniquifyPositions(mesh) {
-    const _positions = mesh.positionsCompressed;
-    const _indices = mesh.indices;
-    const _edgeIndices = mesh.edgeIndices;
-
-    setMaxNumberOfPositions(_positions.length / 3);
-
-    const seq = seqInit.slice(0, _positions.length / 3);
-    const remappings = seqInit.slice(0, _positions.length / 3);
-
-    comparePositions = _positions;
-
-    seq.sort(compareVertex);
-
-    let uniqueIdx = 0;
-
-    remappings[seq[0]] = 0;
-
-    for (let i = 1, len = seq.length; i < len; i++) {
-        if (0 !== compareVertex(seq[i], seq[i - 1])) {
-            uniqueIdx++;
-        }
-        remappings[seq[i]] = uniqueIdx;
-    }
-
-    const numUniquePositions = uniqueIdx + 1;
-    const newPositions = new Uint16Array(numUniquePositions * 3);
-
-    uniqueIdx = 0;
-
-    newPositions [uniqueIdx * 3 + 0] = _positions [seq[0] * 3 + 0];
-    newPositions [uniqueIdx * 3 + 1] = _positions [seq[0] * 3 + 1];
-    newPositions [uniqueIdx * 3 + 2] = _positions [seq[0] * 3 + 2];
-
-    for (let i = 1, len = seq.length; i < len; i++) {
-        if (0 !== compareVertex(seq[i], seq[i - 1])) {
-            uniqueIdx++;
-            newPositions [uniqueIdx * 3 + 0] = _positions [seq[i] * 3 + 0];
-            newPositions [uniqueIdx * 3 + 1] = _positions [seq[i] * 3 + 1];
-            newPositions [uniqueIdx * 3 + 2] = _positions [seq[i] * 3 + 2];
-        }
-        remappings[seq[i]] = uniqueIdx;
-    }
-
-    comparePositions = null;
-
-    const newIndices = new Uint32Array(_indices.length);
-
-    for (let i = 0, len = _indices.length; i < len; i++) {
-        newIndices[i] = remappings [_indices[i]];
-    }
-
-    const newEdgeIndices = new Uint32Array(_edgeIndices.length);
-
-    for (let i = 0, len = _edgeIndices.length; i < len; i++) {
-        newEdgeIndices[i] = remappings [_edgeIndices[i]];
-    }
-
-    return [newPositions, newIndices, newEdgeIndices];
-}
-
-/**
- * @author https://github.com/tmarti, with support from https://tribia.com/
- * @license MIT
  **/
 
 const MAX_RE_BUCKET_FAN_OUT = 8;
@@ -36264,7 +36302,7 @@ function preSortEdgeIndices(edgeIndices) {
     for (let i = 0, len = seq.length; i < len; i++) {
         seq[i] = i;
     }
-    for (let i = 0, len = edgeIndices.length; i < len; i += 2) {
+    for (let i = 0, j = 0, len = edgeIndices.length; i < len; i += 2) {
         if (edgeIndices[i] > edgeIndices[i + 1]) {
             let tmp = edgeIndices[i];
             edgeIndices[i] = edgeIndices[i + 1];
@@ -36465,7 +36503,6 @@ function rebucketPositions(mesh, bitsPerBucket, checkResult = false) {
 
 function doCheckResult(buckets, mesh) {
     const meshDict = {};
-    const edgesDict = {};
 
     let edgeIndicesCount = 0;
 
@@ -36484,9 +36521,8 @@ function doCheckResult(buckets, mesh) {
         edgeIndicesCount += bucket.edgeIndices.length / 2;
 
         for (let i = 0, len = edgeIndices.length; i < len; i += 2) {
-            const key = positionsCompressed[edgeIndices[i] * 3] + "_" + positionsCompressed[edgeIndices[i] * 3 + 1] + "_" + positionsCompressed[edgeIndices[i] * 3 + 2] + "/" +
+            positionsCompressed[edgeIndices[i] * 3] + "_" + positionsCompressed[edgeIndices[i] * 3 + 1] + "_" + positionsCompressed[edgeIndices[i] * 3 + 2] + "/" +
                 positionsCompressed[edgeIndices[i + 1] * 3] + "_" + positionsCompressed[edgeIndices[i + 1] * 3 + 1] + "_" + positionsCompressed[edgeIndices[i + 1] * 3 + 2] + "/";
-            edgesDict[key] = true;
         }
     });
 
@@ -40407,7 +40443,10 @@ class SceneModel extends Component {
         const primitive = instancing ? cfg.geometry.primitive : cfg.primitive;
         const isTriangular = (primitive === "triangles") || (primitive === "solid") || (primitive === "surface");
         const textureSetId = cfg.textureSetId;
-        const useDTX = this._dtxEnabled && isTriangular && (! textureSetId);
+        // Hardware instancing shares the full mesh instead of expanding each copy into DTX triangles.
+        const useInstancing = this._navigationLOD && instancing && cfg.geometry.positionsCompressed &&
+            cfg.geometry.indices?.length >= 3 * 96;
+        const useDTX = this._dtxEnabled && isTriangular && !textureSetId && !useInstancing;
 
         cfg.origin = cfg.origin ? math.addVec3(this._origin, cfg.origin, math.vec3()) : this._origin;
 
@@ -40648,7 +40687,8 @@ class SceneModel extends Component {
                         countIndices += geometry.positions ? geometry.positions.length : geometry.positionsCompressed.length;
                         break;
                 }
-                return Math.round(countIndices);
+                // Three position components per point.
+                return Math.round(countIndices / 3);
             case "lines":
             case "line-strip":
                 switch (cfg.type) {
@@ -47544,6 +47584,102 @@ const Renderer$1 = function (scene, options) {
         };
     })();
 
+    const edlPostRenderer = (function() {
+        let instance = null;
+
+        const init = () => {
+            const programVariablesState = createProgramVariablesState();
+            const programVariables = programVariablesState.programVariables;
+
+            const uColorTexture = programVariables.createUniform("sampler2D", "uColorTexture");
+            const uEdlStrength  = programVariables.createUniform("float", "uEdlStrength");
+            const uEdlRadius    = programVariables.createUniform("float", "uEdlRadius");
+            const uPerspective  = programVariables.createUniform("bool", "uPerspective");
+
+            const program = SAOProgram(
+                gl,
+                "EDLPostRenderer",
+                programVariablesState,
+                (name, vUV, uViewportInv, uCameraNear, uCameraFar, getDepth) => {
+                    return `
+                        #define EDL_EPSILON 1e-6
+
+                        float getEdlLogDepth(const in float d) {
+                            float z;
+                            if (${uPerspective}) {
+                                float ndc = d * 2.0 - 1.0;
+                                z = (2.0 * ${uCameraNear} * ${uCameraFar}) / max(EDL_EPSILON, ${uCameraFar} + ${uCameraNear} - ndc * (${uCameraFar} - ${uCameraNear}));
+                            } else {
+                                z = mix(${uCameraNear}, ${uCameraFar}, d);
+                            }
+                            return log2(max(z, EDL_EPSILON));
+                        }
+
+                        vec4 ${name}() {
+                            vec4 color = texture(${uColorTexture}, ${vUV});
+                            float centerDepth = ${getDepth}(${vUV});
+                            if (centerDepth >= (1.0 - EDL_EPSILON)) {
+                                return color;
+                            }
+
+                            float centerLogZ = getEdlLogDepth(centerDepth);
+                            vec2 stepUV = ${uEdlRadius} * ${uViewportInv};
+
+                            vec2 offsets[8];
+                            offsets[0] = vec2(-1.0,  0.0);
+                            offsets[1] = vec2( 1.0,  0.0);
+                            offsets[2] = vec2( 0.0, -1.0);
+                            offsets[3] = vec2( 0.0,  1.0);
+                            offsets[4] = vec2(-0.70710678, -0.70710678);
+                            offsets[5] = vec2( 0.70710678, -0.70710678);
+                            offsets[6] = vec2(-0.70710678,  0.70710678);
+                            offsets[7] = vec2( 0.70710678,  0.70710678);
+
+                            float sum = 0.0;
+                            for (int i = 0; i < 8; i++) {
+                                vec2 nUV = clamp(${vUV} + offsets[i] * stepUV, vec2(0.0), vec2(1.0));
+                                float nDepth = ${getDepth}(nUV);
+                                if (nDepth < (1.0 - EDL_EPSILON)) {
+                                    float nLogZ = getEdlLogDepth(nDepth);
+                                    sum += max(0.0, centerLogZ - nLogZ);
+                                }
+                            }
+
+                            float response = sum * 0.125;
+                            float shade = exp(-response * ${uEdlStrength} * 12.0);
+                            return vec4(color.rgb * shade, color.a);
+                        }`;
+                });
+
+            return {
+                destroy: program.destroy,
+                render: (viewportSize, project, edl, colorTexture, depthTexture) => {
+                    program.bind(viewportSize, project, depthTexture);
+                    uColorTexture.setInputValue(colorTexture);
+                    uEdlStrength.setInputValue(edl.edlStrength);
+                    uEdlRadius.setInputValue(edl.edlRadius);
+                    uPerspective.setInputValue(scene.camera.projection === "perspective");
+                    program.draw();
+                }
+            };
+        };
+
+        return {
+            destroy: () => {
+                if (instance) {
+                    instance.destroy();
+                    instance = null;
+                }
+            },
+            render: (viewportSize, project, edl, colorTexture, depthTexture) => {
+                if (!instance) {
+                    instance = init();
+                }
+                instance.render(viewportSize, project, edl, colorTexture, depthTexture);
+            }
+        };
+    })();
+
     const getSceneCameraViewParams = (function() {
         let params = null; // scene.camera not defined yet
         return function() {
@@ -47798,7 +47934,23 @@ const Renderer$1 = function (scene, options) {
             }
         });
 
-        drawColor(pass, clear, occlusionTexture);
+        const edl = scene.edl;
+        if (edl && edl.possible) {
+            const size = [gl.drawingBufferWidth, gl.drawingBufferHeight];
+            const edlRenderBuffer = renderBufferManager.getRenderBuffer("edlScene", [], true);
+            edlRenderBuffer.setSize(size);
+            edlRenderBuffer.bind();
+            drawColor(pass, true, occlusionTexture);
+            edlRenderBuffer.unbind();
+
+            gl.viewport(0, 0, size[0], size[1]);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+            gl.disable(gl.CULL_FACE);
+            edlPostRenderer.render(size, scene.camera.project, edl, edlRenderBuffer.colorTextures[0], edlRenderBuffer.depthTexture);
+        } else {
+            drawColor(pass, clear, occlusionTexture);
+        }
     }
 
     function drawSAOBuffers(pass) {
@@ -49003,6 +49155,7 @@ const Renderer$1 = function (scene, options) {
 
         saoOcclusionRenderer.destroy();
         saoDepthLimitedBlurRenderer.destroy();
+        edlPostRenderer.destroy();
 
         if (this._occlusionTester) {
             this._occlusionTester.destroy();
@@ -53355,6 +53508,177 @@ class SAO extends Component {
     }
 }
 
+const EDL_DEFAULTS = Object.freeze({
+    enabled: false,
+    edlStrength: 1.0,
+    edlRadius: 1.0
+});
+
+const EDL_LIMITS = Object.freeze({
+    edlStrength: {min: 0.0, max: 5.0},
+    edlRadius: {min: 0.5, max: 10.0}
+});
+
+function clampNumber(value, fallback, min, max) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return fallback;
+    }
+    return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * @desc Configures Eye-Dome Lighting (EDL) post-processing for a {@link Scene}.
+ *
+ * EDL enhances depth perception and silhouette contrast, especially for dense point cloud models.
+ * Located at {@link Scene#edl}.
+ */
+class EDL extends Component {
+
+    /** @private */
+    constructor(owner, cfg = {}) {
+        super(owner, cfg);
+
+        const gl = this.scene && this.scene.canvas && this.scene.canvas.gl;
+        const isWebGL2 = (typeof WebGL2RenderingContext !== "undefined") && (gl instanceof WebGL2RenderingContext);
+        this._supported = Boolean(isWebGL2 || WEBGL_INFO.SUPPORTED_EXTENSIONS["WEBGL_depth_texture"]);
+
+        this._enabled = false;
+        this._edlStrength = EDL_DEFAULTS.edlStrength;
+        this._edlRadius = EDL_DEFAULTS.edlRadius;
+
+        this.enabled = cfg.enabled;
+        this.edlStrength = cfg.edlStrength;
+        this.edlRadius = cfg.edlRadius;
+    }
+
+    /**
+     * Gets whether EDL is supported by the current WebGL context.
+     *
+     * @type {Boolean}
+     */
+    get supported() {
+        return this._supported;
+    }
+
+    /**
+     * Sets whether EDL is enabled for the {@link Scene}.
+     *
+     * Default value is ````false````.
+     *
+     * @type {Boolean}
+     */
+    set enabled(value) {
+        value = !!value;
+        if (this._enabled === value) {
+            return;
+        }
+        this._enabled = value;
+        this.glRedraw();
+        this.fire("enabled", this._enabled);
+    }
+
+    /**
+     * Gets whether EDL is enabled for the {@link Scene}.
+     *
+     * @type {Boolean}
+     */
+    get enabled() {
+        return this._enabled;
+    }
+
+    /**
+     * Sets the EDL shading strength.
+     *
+     * Clamped to ````[0.0, 5.0]````. Default value is ````1.0````.
+     *
+     * @type {Number}
+     */
+    set edlStrength(value) {
+        const next = clampNumber(
+            value,
+            EDL_DEFAULTS.edlStrength,
+            EDL_LIMITS.edlStrength.min,
+            EDL_LIMITS.edlStrength.max
+        );
+        if (this._edlStrength === next) {
+            return;
+        }
+        this._edlStrength = next;
+        this.glRedraw();
+        this.fire("edlStrength", this._edlStrength);
+    }
+
+    /**
+     * Gets the EDL shading strength.
+     *
+     * @type {Number}
+     */
+    get edlStrength() {
+        return this._edlStrength;
+    }
+
+    /**
+     * Sets the EDL sampling radius in pixels.
+     *
+     * Clamped to ````[0.5, 10.0]````. Default value is ````1.0````.
+     *
+     * @type {Number}
+     */
+    set edlRadius(value) {
+        const next = clampNumber(
+            value,
+            EDL_DEFAULTS.edlRadius,
+            EDL_LIMITS.edlRadius.min,
+            EDL_LIMITS.edlRadius.max
+        );
+        if (this._edlRadius === next) {
+            return;
+        }
+        this._edlRadius = next;
+        this.glRedraw();
+        this.fire("edlRadius", this._edlRadius);
+    }
+
+    /**
+     * Gets the EDL sampling radius in pixels.
+     *
+     * @type {Number}
+     */
+    get edlRadius() {
+        return this._edlRadius;
+    }
+
+    /**
+     * Returns true if EDL can currently be applied in the renderer.
+     *
+     * @private
+     * @returns {Boolean}
+     */
+    get possible() {
+        if (!this._supported || !this._enabled) {
+            return false;
+        }
+        const projection = this.scene && this.scene.camera && this.scene.camera.projection;
+        if (projection === "customProjection" || projection === "frustum") {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Resets EDL strength and radius (and optionally enabled state) to defaults.
+     *
+     * @param {Boolean} [resetEnabled=false] Also reset ````enabled```` to ````false```` when ````true````.
+     */
+    reset(resetEnabled = false) {
+        this.edlStrength = EDL_DEFAULTS.edlStrength;
+        this.edlRadius = EDL_DEFAULTS.edlRadius;
+        if (resetEnabled) {
+            this.enabled = EDL_DEFAULTS.enabled;
+        }
+    }
+}
+
 /**
  * @desc Configures cross-section slices for a {@link Scene}.
  *
@@ -53663,7 +53987,9 @@ class PointsMaterial extends Material {
             maxPerspectivePointSize: null,
             filterIntensity: null,
             minIntensity: null,
-            maxIntensity: null
+            maxIntensity: null,
+            renderFraction: 1.0,
+            densityDistance: 0
         });
 
         if (cfg.preset) { // Apply preset then override with configs where provided
@@ -53898,6 +54224,68 @@ class PointsMaterial extends Material {
      */
     get maxIntensity() {
         return this._state.maxIntensity;
+    }
+
+    /**
+     * Sets the fraction of points that are rendered, in the range ````[0..1]````.
+     *
+     * Each point is kept or dropped by a hash of its vertex index, so a fraction below ````1```` draws an even,
+     * stable subsample of every point cloud. Used to hold point clouds within a point budget. Not part of
+     * {@link PointsMaterial#hash}, so changing it never recompiles shaders.
+     *
+     * Default value is ````1````.
+     *
+     * @type {Number}
+     */
+    set renderFraction(value) {
+        value = (value !== undefined && value !== null) ? Math.min(1, Math.max(0, value)) : 1.0;
+        if (this._state.renderFraction === value) {
+            return;
+        }
+        this._state.renderFraction = value;
+        this.glRedraw();
+    }
+
+    /**
+     * Gets the fraction of points that are rendered.
+     *
+     * Default value is ````1````.
+     *
+     * @type {Number}
+     */
+    get renderFraction() {
+        return this._state.renderFraction;
+    }
+
+    /**
+     * Sets the distance, in World-space units, within which every point is rendered.
+     *
+     * Beyond this distance the share of points rendered falls with the square of the distance from the eye, which keeps
+     * the number of points per pixel roughly even. Combined with {@link PointsMaterial#renderFraction}. ````0```` renders
+     * points at every distance. Not part of {@link PointsMaterial#hash}, so changing it never recompiles shaders.
+     *
+     * Default value is ````0````.
+     *
+     * @type {Number}
+     */
+    set densityDistance(value) {
+        value = (value !== undefined && value !== null && value > 0) ? value : 0;
+        if (this._state.densityDistance === value) {
+            return;
+        }
+        this._state.densityDistance = value;
+        this.glRedraw();
+    }
+
+    /**
+     * Gets the distance within which every point is rendered.
+     *
+     * Default value is ````0````.
+     *
+     * @type {Number}
+     */
+    get densityDistance() {
+        return this._state.densityDistance;
     }
 
     /**
@@ -55004,13 +55392,14 @@ class Scene extends Component {
                     return hash;
                 }
                 const numAllocatedSectionPlanes = this.getNumAllocatedSectionPlanes();
-                this.sectionPlanes;
+                const sectionPlanes = this.sectionPlanes;
                 if (numAllocatedSectionPlanes === 0) {
                     return this.hash = ";";
                 }
 
                 const hashParts = [];
                 for (let i = 0, len = numAllocatedSectionPlanes; i < len; i++) {
+                    sectionPlanes[i];
                     hashParts.push("cp");
                 }
                 hashParts.push(";");
@@ -55198,6 +55587,16 @@ class Scene extends Component {
             enabled: cfg.saoEnabled
         });
 
+        /** Configures Eye-Dome Lighting (EDL) for this Scene.
+         * @type {EDL}
+         * @final
+         */
+        this.edl = new EDL(this, {
+            enabled: cfg.edlEnabled,
+            edlStrength: cfg.edlStrength,
+            edlRadius: cfg.edlRadius
+        });
+
         /** Configures Cross Sections for this Scene.
          * @type {CrossSections}
          * @final
@@ -55271,6 +55670,13 @@ class Scene extends Component {
     }
 
     _initDefaults() {
+
+        this.geometry;
+        this.material;
+        this.xrayMaterial;
+        this.edgeMaterial;
+        this.selectedMaterial;
+        this.highlightMaterial;
     }
 
     _addComponent(component) {
@@ -60068,6 +60474,8 @@ class TouchPanRotateAndDollyHandler {
 
             if (touches.length === 1 && changedTouches.length === 1) {
 
+                states.touchStartTime;
+
                 getCanvasPosFromEvent$1(touches[0], canvas, tapStartCanvasPos);
 
                 if (configs.followPointer) {
@@ -63729,9 +64137,171 @@ function isBrowser$1() {
 
 // Extract injected version from package.json (injected by babel plugin)
 // @ts-expect-error
-const VERSION$7 = "4.1.0" ;
+const VERSION$7 = "4.1.2" ;
 // TODO - wish we could just export a constant
 // export const isBrowser = checkIfBrowser();
+
+function assert$3(condition, message) {
+    if (!condition) {
+        throw new Error(message || 'Assertion failed');
+    }
+}
+
+// probe.gl
+/**
+ * Get logLevel from first argument:
+ * - log(logLevel, message, args) => logLevel
+ * - log(message, args) => 0
+ * - log({logLevel, ...}, message, args) => logLevel
+ * - log({logLevel, message, args}) => logLevel
+ */
+function normalizeLogLevel(logLevel) {
+    if (!logLevel) {
+        return 0;
+    }
+    let resolvedLevel;
+    switch (typeof logLevel) {
+        case 'number':
+            resolvedLevel = logLevel;
+            break;
+        case 'object':
+            // Backward compatibility
+            // TODO - deprecate `priority`
+            // @ts-expect-error
+            resolvedLevel = logLevel.logLevel || logLevel.priority || 0;
+            break;
+        default:
+            return 0;
+    }
+    // 'log level must be a number'
+    assert$3(Number.isFinite(resolvedLevel) && resolvedLevel >= 0);
+    return resolvedLevel;
+}
+/**
+ * "Normalizes" the various argument patterns into an object with known types
+ * - log(logLevel, message, args) => {logLevel, message, args}
+ * - log(message, args) => {logLevel: 0, message, args}
+ * - log({logLevel, ...}, message, args) => {logLevel, message, args}
+ * - log({logLevel, message, args}) => {logLevel, message, args}
+ */
+function normalizeArguments(opts) {
+    const { logLevel, message } = opts;
+    opts.logLevel = normalizeLogLevel(logLevel);
+    // We use `arguments` instead of rest parameters (...args) because IE
+    // does not support the syntax. Rest parameters is transpiled to code with
+    // perf impact. Doing it here instead avoids constructing args when logging is
+    // disabled.
+    // TODO - remove when/if IE support is dropped
+    const args = opts.args ? Array.from(opts.args) : [];
+    // args should only contain arguments that appear after `message`
+    // args should only contain arguments that appear after `message`
+    // eslint-disable-next-line no-empty
+    while (args.length && args.shift() !== message) { }
+    switch (typeof logLevel) {
+        case 'string':
+        case 'function':
+            if (message !== undefined) {
+                args.unshift(message);
+            }
+            opts.message = logLevel;
+            break;
+        case 'object':
+            Object.assign(opts, logLevel);
+            break;
+    }
+    // Resolve functions into strings by calling them
+    if (typeof opts.message === 'function') {
+        opts.message = opts.message();
+    }
+    const messageType = typeof opts.message;
+    // 'log message must be a string' or object
+    assert$3(messageType === 'string' || messageType === 'object');
+    // original opts + normalized opts + opts arg + fixed up message
+    return Object.assign(opts, { args }, opts.opts);
+}
+
+// probe.gl
+const noop = () => { };
+/**
+ * Base logger that implements log level handling and once de-duplication.
+ * Concrete loggers implement `_emit` to perform actual output.
+ */
+class BaseLog {
+    constructor({ level = 0 } = {}) {
+        this.userData = {};
+        this._onceCache = new Set();
+        this._level = level;
+    }
+    set level(newLevel) {
+        this.setLevel(newLevel);
+    }
+    get level() {
+        return this.getLevel();
+    }
+    setLevel(level) {
+        this._level = level;
+        return this;
+    }
+    getLevel() {
+        return this._level;
+    }
+    // Unconditional logging
+    warn(message, ...args) {
+        return this._log('warn', 0, message, args, { once: true });
+    }
+    error(message, ...args) {
+        return this._log('error', 0, message, args);
+    }
+    // Conditional logging
+    log(logLevel, message, ...args) {
+        return this._log('log', logLevel, message, args);
+    }
+    info(logLevel, message, ...args) {
+        return this._log('info', logLevel, message, args);
+    }
+    once(logLevel, message, ...args) {
+        return this._log('once', logLevel, message, args, { once: true });
+    }
+    _log(type, logLevel, message, args, options = {}) {
+        const normalized = normalizeArguments({
+            logLevel,
+            message,
+            args: this._buildArgs(logLevel, message, args),
+            opts: options
+        });
+        return this._createLogFunction(type, normalized, options);
+    }
+    _buildArgs(logLevel, message, args) {
+        return [logLevel, message, ...args];
+    }
+    _createLogFunction(type, normalized, options) {
+        if (!this._shouldLog(normalized.logLevel)) {
+            return noop;
+        }
+        const tag = this._getOnceTag(options.tag ?? normalized.tag ?? normalized.message);
+        if ((options.once || normalized.once) && tag !== undefined) {
+            if (this._onceCache.has(tag)) {
+                return noop;
+            }
+            this._onceCache.add(tag);
+        }
+        return this._emit(type, normalized);
+    }
+    _shouldLog(logLevel) {
+        return this.getLevel() >= normalizeLogLevel(logLevel);
+    }
+    _getOnceTag(tag) {
+        if (tag === undefined) {
+            return undefined;
+        }
+        try {
+            return typeof tag === 'string' ? tag : String(tag);
+        }
+        catch {
+            return undefined;
+        }
+    }
+}
 
 // probe.gl, MIT license
 function getStorage(type) {
@@ -63880,31 +64450,36 @@ function autobind(obj, predefined = ['constructor']) {
     }
 }
 
-function assert$3(condition, message) {
-    if (!condition) {
-        throw new Error(message || 'Assertion failed');
+class Probe {
+    getHighResolutionTimer() {
+        let timestamp;
+        if (isBrowser$1() && window_.performance) {
+            timestamp = window_?.performance?.now?.();
+        }
+        else if ('hrtime' in process_) {
+            // @ts-ignore
+            const timeParts = process_?.hrtime?.();
+            timestamp = timeParts[0] * 1000 + timeParts[1] / 1e6;
+        }
+        else {
+            timestamp = Date.now();
+        }
+        return timestamp;
+    }
+    getMemoryUsageMB() {
+        const performance = window_?.performance;
+        const usedJSHeapSize = performance?.memory?.usedJSHeapSize;
+        if (usedJSHeapSize === undefined || usedJSHeapSize === null) {
+            return null;
+        }
+        return Math.trunc(usedJSHeapSize / 1024 / 1024);
     }
 }
+const probe = new Probe();
+globalThis.Probe = Probe;
+globalThis.probe = probe;
 
-// probe.gl, MIT license
-/** Get best timer available. */
-function getHiResTimestamp() {
-    let timestamp;
-    if (isBrowser$1() && window_.performance) {
-        timestamp = window_?.performance?.now?.();
-    }
-    else if ('hrtime' in process_) {
-        // @ts-ignore
-        const timeParts = process_?.hrtime?.();
-        timestamp = timeParts[0] * 1000 + timeParts[1] / 1e6;
-    }
-    else {
-        timestamp = Date.now();
-    }
-    return timestamp;
-}
-
-// probe.gl, MIT license
+// probe.gl
 // Instrumentation in other packages may override console methods, so preserve them here
 const originalConsole = {
     debug: isBrowser$1() ? console.debug || console.log : console.log,
@@ -63917,44 +64492,36 @@ const DEFAULT_LOG_CONFIGURATION = {
     enabled: true,
     level: 0
 };
-function noop() { } // eslint-disable-line @typescript-eslint/no-empty-function
-const cache = {};
-const ONCE = { once: true };
 /** A console wrapper */
-class Log {
+class ProbeLog extends BaseLog {
     constructor({ id } = { id: '' }) {
+        super({ level: 0 });
         this.VERSION = VERSION$7;
-        this._startTs = getHiResTimestamp();
-        this._deltaTs = getHiResTimestamp();
+        this._startTs = probe.getHighResolutionTimer();
+        this._deltaTs = probe.getHighResolutionTimer();
         this.userData = {};
         // TODO - fix support from throttling groups
         this.LOG_THROTTLE_TIMEOUT = 0; // Time before throttled messages are logged again
         this.id = id;
         this.userData = {};
-        this._storage = new LocalStorage(`__probe-${this.id}__`, DEFAULT_LOG_CONFIGURATION);
+        this._storage = new LocalStorage(`__probe-${this.id}__`, { [this.id]: DEFAULT_LOG_CONFIGURATION });
         this.timeStamp(`${this.id} started`);
         autobind(this);
         Object.seal(this);
     }
-    set level(newLevel) {
-        this.setLevel(newLevel);
-    }
-    get level() {
-        return this.getLevel();
-    }
     isEnabled() {
-        return this._storage.config.enabled;
+        return this._getConfiguration().enabled;
     }
     getLevel() {
-        return this._storage.config.level;
+        return this._getConfiguration().level;
     }
     /** @return milliseconds, with fractions */
     getTotal() {
-        return Number((getHiResTimestamp() - this._startTs).toPrecision(10));
+        return Number((probe.getHighResolutionTimer() - this._startTs).toPrecision(10));
     }
     /** @return milliseconds, with fractions */
     getDelta() {
-        return Number((getHiResTimestamp() - this._deltaTs).toPrecision(10));
+        return Number((probe.getHighResolutionTimer() - this._deltaTs).toPrecision(10));
     }
     /** @deprecated use logLevel */
     set priority(newPriority) {
@@ -63970,20 +64537,20 @@ class Log {
     }
     // Configure
     enable(enabled = true) {
-        this._storage.setConfiguration({ enabled });
+        this._updateConfiguration({ enabled });
         return this;
     }
     setLevel(level) {
-        this._storage.setConfiguration({ level });
+        this._updateConfiguration({ level });
         return this;
     }
     /** return the current status of the setting */
     get(setting) {
-        return this._storage.config[setting];
+        return this._getConfiguration()[setting];
     }
     // update the status of the setting
     set(setting, value) {
-        this._storage.setConfiguration({ [setting]: value });
+        this._updateConfiguration({ [setting]: value });
     }
     /** Logs the current settings as a table */
     settings() {
@@ -64000,11 +64567,16 @@ class Log {
             throw new Error(message || 'Assertion failed');
         }
     }
-    warn(message) {
-        return this._getLogFunction(0, message, originalConsole.warn, arguments, ONCE);
+    warn(message, ...args) {
+        return this._log('warn', 0, message, args, {
+            method: originalConsole.warn,
+            once: true
+        });
     }
-    error(message) {
-        return this._getLogFunction(0, message, originalConsole.error, arguments);
+    error(message, ...args) {
+        return this._log('error', 0, message, args, {
+            method: originalConsole.error
+        });
     }
     /** Print a deprecation warning */
     deprecated(oldUsage, newUsage) {
@@ -64015,51 +64587,73 @@ in a later version. Use \`${newUsage}\` instead`);
     removed(oldUsage, newUsage) {
         return this.error(`\`${oldUsage}\` has been removed. Use \`${newUsage}\` instead`);
     }
-    probe(logLevel, message) {
-        return this._getLogFunction(logLevel, message, originalConsole.log, arguments, {
+    probe(logLevel, message, ...args) {
+        const memoryUsageMB = probe.getMemoryUsageMB();
+        if (memoryUsageMB !== null) {
+            const memoryUsagePrefix = `${memoryUsageMB}MB `;
+            if (typeof message === 'function') {
+                message = () => `${memoryUsagePrefix}${message()}`;
+            }
+            else if (typeof message === 'string') {
+                message = `${memoryUsagePrefix}${message}`;
+            }
+        }
+        return this._log('log', logLevel, message, args, {
+            method: originalConsole.log,
             time: true,
             once: true
         });
     }
-    log(logLevel, message) {
-        return this._getLogFunction(logLevel, message, originalConsole.debug, arguments);
+    log(logLevel, message, ...args) {
+        return this._log('log', logLevel, message, args, {
+            method: originalConsole.debug
+        });
     }
-    info(logLevel, message) {
-        return this._getLogFunction(logLevel, message, console.info, arguments);
+    info(logLevel, message, ...args) {
+        return this._log('info', logLevel, message, args, { method: console.info });
     }
-    once(logLevel, message) {
-        return this._getLogFunction(logLevel, message, originalConsole.debug || originalConsole.info, arguments, ONCE);
+    once(logLevel, message, ...args) {
+        return this._log('once', logLevel, message, args, {
+            method: originalConsole.debug || originalConsole.info,
+            once: true
+        });
     }
     /** Logs an object as a table */
     table(logLevel, table, columns) {
         if (table) {
-            return this._getLogFunction(logLevel, table, console.table || noop, (columns && [columns]), {
+            return this._log('table', logLevel, table, (columns && [columns]) || [], {
+                method: console.table || noop,
                 tag: getTableHeader(table)
             });
         }
         return noop;
     }
     time(logLevel, message) {
-        return this._getLogFunction(logLevel, message, console.time ? console.time : console.info);
+        return this._log('time', logLevel, message, [], {
+            method: console.time ? console.time : console.info
+        });
     }
     timeEnd(logLevel, message) {
-        return this._getLogFunction(logLevel, message, console.timeEnd ? console.timeEnd : console.info);
+        return this._log('time', logLevel, message, [], {
+            method: console.timeEnd ? console.timeEnd : console.info
+        });
     }
     timeStamp(logLevel, message) {
-        return this._getLogFunction(logLevel, message, console.timeStamp || noop);
+        return this._log('time', logLevel, message, [], {
+            method: console.timeStamp || noop
+        });
     }
     group(logLevel, message, opts = { collapsed: false }) {
-        const options = normalizeArguments({ logLevel, message, opts });
-        const { collapsed } = opts;
-        // @ts-expect-error
-        options.method = (collapsed ? console.groupCollapsed : console.group) || console.info;
-        return this._getLogFunction(options);
+        const method = (opts.collapsed ? console.groupCollapsed : console.group) || console.info;
+        return this._log('group', logLevel, message, [], { method });
     }
     groupCollapsed(logLevel, message, opts = {}) {
         return this.group(logLevel, message, Object.assign({}, opts, { collapsed: true }));
     }
     groupEnd(logLevel) {
-        return this._getLogFunction(logLevel, '', console.groupEnd || noop);
+        return this._log('groupEnd', logLevel, '', [], {
+            method: console.groupEnd || noop
+        });
     }
     // EXPERIMENTAL
     withGroup(logLevel, message, func) {
@@ -64076,112 +64670,37 @@ in a later version. Use \`${newUsage}\` instead`);
             console.trace();
         }
     }
-    // PRIVATE METHODS
-    /** Deduces log level from a variety of arguments */
     _shouldLog(logLevel) {
-        return this.isEnabled() && this.getLevel() >= normalizeLogLevel(logLevel);
+        return this.isEnabled() && super._shouldLog(logLevel);
     }
-    _getLogFunction(logLevel, message, method, args, opts) {
-        if (this._shouldLog(logLevel)) {
-            // normalized opts + timings
-            opts = normalizeArguments({ logLevel, message, args, opts });
-            method = method || opts.method;
-            assert$3(method);
-            opts.total = this.getTotal();
-            opts.delta = this.getDelta();
-            // reset delta timer
-            this._deltaTs = getHiResTimestamp();
-            const tag = opts.tag || opts.message;
-            if (opts.once && tag) {
-                if (!cache[tag]) {
-                    cache[tag] = getHiResTimestamp();
-                }
-                else {
-                    return noop;
-                }
-            }
-            // TODO - Make throttling work with groups
-            // if (opts.nothrottle || !throttle(tag, this.LOG_THROTTLE_TIMEOUT)) {
-            //   return noop;
-            // }
-            message = decorateMessage(this.id, opts.message, opts);
-            // Bind console function so that it can be called after being returned
-            return method.bind(console, message, ...opts.args);
+    _emit(_type, normalized) {
+        const method = normalized.method;
+        assert$3(method);
+        normalized.total = this.getTotal();
+        normalized.delta = this.getDelta();
+        // reset delta timer
+        this._deltaTs = probe.getHighResolutionTimer();
+        const message = decorateMessage(this.id, normalized.message, normalized);
+        // Bind console function so that it can be called after being returned
+        return method.bind(console, message, ...normalized.args);
+    }
+    _getConfiguration() {
+        if (!this._storage.config[this.id]) {
+            this._updateConfiguration(DEFAULT_LOG_CONFIGURATION);
         }
-        return noop;
+        // @ts-expect-error guaranteed to be defined
+        return this._storage.config[this.id];
+    }
+    _updateConfiguration(configuration) {
+        const currentConfiguration = this._storage.config[this.id] || {
+            ...DEFAULT_LOG_CONFIGURATION
+        };
+        this._storage.setConfiguration({
+            [this.id]: { ...currentConfiguration, ...configuration }
+        });
     }
 }
-Log.VERSION = VERSION$7;
-/**
- * Get logLevel from first argument:
- * - log(logLevel, message, args) => logLevel
- * - log(message, args) => 0
- * - log({logLevel, ...}, message, args) => logLevel
- * - log({logLevel, message, args}) => logLevel
- */
-function normalizeLogLevel(logLevel) {
-    if (!logLevel) {
-        return 0;
-    }
-    let resolvedLevel;
-    switch (typeof logLevel) {
-        case 'number':
-            resolvedLevel = logLevel;
-            break;
-        case 'object':
-            // Backward compatibility
-            // TODO - deprecate `priority`
-            // @ts-expect-error
-            resolvedLevel = logLevel.logLevel || logLevel.priority || 0;
-            break;
-        default:
-            return 0;
-    }
-    // 'log level must be a number'
-    assert$3(Number.isFinite(resolvedLevel) && resolvedLevel >= 0);
-    return resolvedLevel;
-}
-/**
- * "Normalizes" the various argument patterns into an object with known types
- * - log(logLevel, message, args) => {logLevel, message, args}
- * - log(message, args) => {logLevel: 0, message, args}
- * - log({logLevel, ...}, message, args) => {logLevel, message, args}
- * - log({logLevel, message, args}) => {logLevel, message, args}
- */
-function normalizeArguments(opts) {
-    const { logLevel, message } = opts;
-    opts.logLevel = normalizeLogLevel(logLevel);
-    // We use `arguments` instead of rest parameters (...args) because IE
-    // does not support the syntax. Rest parameters is transpiled to code with
-    // perf impact. Doing it here instead avoids constructing args when logging is
-    // disabled.
-    // TODO - remove when/if IE support is dropped
-    const args = opts.args ? Array.from(opts.args) : [];
-    // args should only contain arguments that appear after `message`
-    // eslint-disable-next-line no-empty
-    while (args.length && args.shift() !== message) { }
-    switch (typeof logLevel) {
-        case 'string':
-        case 'function':
-            if (message !== undefined) {
-                args.unshift(message);
-            }
-            opts.message = logLevel;
-            break;
-        case 'object':
-            Object.assign(opts, logLevel);
-            break;
-    }
-    // Resolve functions into strings by calling them
-    if (typeof opts.message === 'function') {
-        opts.message = opts.message();
-    }
-    const messageType = typeof opts.message;
-    // 'log message must be a string' or object
-    assert$3(messageType === 'string' || messageType === 'object');
-    // original opts + normalized opts + opts arg + fixed up message
-    return Object.assign(opts, { args }, opts.opts);
-}
+ProbeLog.VERSION = VERSION$7;
 function decorateMessage(id, message, opts) {
     if (typeof message === 'string') {
         const time = opts.time ? leftPad(formatTime(opts.total)) : '';
@@ -64207,7 +64726,7 @@ const VERSION$6 = "4.3.3" ;
 const version = VERSION$6[0] >= '0' && VERSION$6[0] <= '9' ? `v${VERSION$6}` : '';
 // Make sure we set the global variable
 function createLog() {
-    const log = new Log({ id: 'loaders.gl' });
+    const log = new ProbeLog({ id: 'loaders.gl' });
     globalThis.loaders = globalThis.loaders || {};
     globalThis.loaders.log = log;
     globalThis.loaders.version = version;
@@ -65783,7 +66302,7 @@ async function fetchFile$1(urlOrData, fetchOptions) {
 }
 
 // loaders.gl
-const probeLog = new Log({ id: 'loaders.gl' });
+const probeLog = new ProbeLog({ id: 'loaders.gl' });
 // Logs nothing
 class NullLog {
     log() {
@@ -74272,6 +74791,9 @@ class GLTFPostProcessor {
             // @ts-expect-error id could already be present, glTF standard does not prevent it
             id: gltfCamera.id || `camera-${index}`
         };
+        // TODO - create 4x4 matrices
+        if (camera.perspective) ;
+        if (camera.orthographic) ;
         return camera;
     }
 }
@@ -74518,11 +75040,11 @@ function getModule() {
     }
     moduleOverrides = null;
     if (Module['arguments'])
-        ;
+        Module['arguments'];
     if (Module['thisProgram'])
-        ;
+        Module['thisProgram'];
     if (Module['quit'])
-        ;
+        Module['quit'];
     new Array(0);
     var tempRet0 = 0;
     var setTempRet0 = function (value) {
@@ -74533,9 +75055,9 @@ function getModule() {
     };
     var GLOBAL_BASE = 8;
     if (Module['wasmBinary'])
-        ;
+        Module['wasmBinary'];
     if (Module['noExitRuntime'])
-        ;
+        Module['noExitRuntime'];
     var ABORT = false;
     function assert(condition, text) {
         if (!condition) {
@@ -111719,7 +112241,7 @@ class FastNavPlugin extends Plugin {
      * @param {Boolean} [cfg.hideSAO=true] Whether to temporarily hide scalable ambient occlusion (SAO) whenever we interact with the Viewer.
      * @param {Boolean} [cfg.hideEdges=true] Whether to temporarily hide edges whenever we interact with the Viewer.
      * @param {Boolean} [cfg.hideTransparentObjects=false] Whether to temporarily hide transparent objects whenever we interact with the Viewer.
-     * @param {Number} [cfg.scaleCanvasResolution=false] Whether to temporarily down-scale the canvas resolution whenever we interact with the Viewer.
+     * @param {Boolean|"auto"} [cfg.scaleCanvasResolution=false] Downscale during navigation; "auto" only for large LOD models.
      * @param {Number} [cfg.defaultScaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we stop interacting with the Viewer.
      * @param {Number} [cfg.scaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we interact with the Viewer.
      * @param {Boolean} [cfg.delayBeforeRestore=true] Whether to temporarily have a delay before restoring normal rendering after we stop interacting with the Viewer.
@@ -111735,7 +112257,7 @@ class FastNavPlugin extends Plugin {
         this._hideSAO = cfg.hideSAO !== false;
         this._hideEdges = cfg.hideEdges !== false;
         this._hideTransparentObjects = !!cfg.hideTransparentObjects;
-        this._scaleCanvasResolution = !!cfg.scaleCanvasResolution;
+        this._scaleCanvasResolution = cfg.scaleCanvasResolution ?? false;
         this._defaultScaleCanvasResolutionFactor = cfg.defaultScaleCanvasResolutionFactor;
         this._scaleCanvasResolutionFactor = cfg.scaleCanvasResolutionFactor || 0.6;
         this._delayBeforeRestore = (cfg.delayBeforeRestore !== false);
@@ -111755,9 +112277,12 @@ class FastNavPlugin extends Plugin {
                 viewer.scene._renderer.setTransparentEnabled(!this._hideTransparentObjects);
                 viewer.scene._renderer.setEdgesEnabled(!this._hideEdges);
                 this._originalCanvasResolutionScale = viewer.scene.canvas.resolutionScale;
-                if (this._scaleCanvasResolution) {
-                    viewer.scene.canvas.resolutionScale = this._scaleCanvasResolutionFactor;
-                } else {
+                const scaleCanvas = this._scaleCanvasResolution === "auto"
+                    ? Object.values(viewer.scene.models).some(m => m._navigationLOD)
+                    : this._scaleCanvasResolution;
+                if (scaleCanvas) {
+                    viewer.scene.canvas.resolutionScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor);
+                } else if (this._defaultScaleCanvasResolutionFactor) {
                     viewer.scene.canvas.resolutionScale = this._defaultScaleCanvasResolutionFactor;
                 }
                 if (this._onMoved) {
@@ -111915,7 +112440,7 @@ class FastNavPlugin extends Plugin {
      *
      * The scaling factor is configured via {@link FastNavPlugin#scaleCanvasResolutionFactor}.
      *
-     * @return {Boolean} ````true```` if scaling the canvas resolution.
+     * @return {Boolean|"auto"} Canvas scaling mode.
      */
     get scaleCanvasResolution() {
         return this._scaleCanvasResolution;
@@ -111928,7 +112453,7 @@ class FastNavPlugin extends Plugin {
      *
      * The scaling factor is configured via {@link FastNavPlugin#scaleCanvasResolutionFactor}.
      *
-     * @param {Boolean} scaleCanvasResolution ````true```` to scale the canvas resolution.
+     * @param {Boolean|"auto"} scaleCanvasResolution Scale for all, none, or only large LOD models.
      */
     set scaleCanvasResolution(scaleCanvasResolution) {
         this._scaleCanvasResolution = scaleCanvasResolution;
@@ -126852,9 +127377,8 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                                     }
                                     geometryArrays.geometryPositions = null;
                                 }
-                                
-                                geometryArraysCache[geometryId] = geometryArrays;
                             }
+                            geometryArraysCache[geometryId] = geometryArrays;
                         }
                     }
 
@@ -128012,6 +128536,7 @@ class XKTLoaderPlugin extends Plugin {
      * all geometry instances into batches (````false````), and not use instancing to render them. A function will be called with a `{ instanceCount: <number> }` argument. Setting this ````false```` can significantly
      * improve Viewer performance for models that have excessive geometry reuse, but may also increase the amount of
      * browser and GPU memory used by the model. See [#769](https://github.com/xeokit/xeokit-sdk/issues/769) for more info.
+     * @param {Boolean} [params.navigationLOD=false] Use hardware instancing and adaptive canvas resolution for large batched IFC models.
      * @param {Boolean} [params.dtxEnabled=true] When ````true```` (default) use data textures (DTX), where appropriate, to
      * represent the returned model. Set false to always use vertex buffer objects (VBOs). Note that DTX is only applicable
      * to non-textured triangle meshes, and that VBOs are always used for meshes that have textures, line segments, or point
@@ -128247,6 +128772,17 @@ class XKTLoaderPlugin extends Plugin {
                     };
                     loadNext();
                 };
+                const configureNavigation = manifest => {
+                    if (params.navigationLOD && manifest.converterApplication === "convert-ifc-batched") {
+                        // Older manifests only report the number of input objects per part.
+                        sceneModel._navigationLOD = manifest.renderTriangles != null
+                            ? manifest.renderTriangles >= 5000000
+                            : manifest.xktFiles.length * manifest.batchSize >= 50000;
+                        if (sceneModel._navigationLOD && reuseGeometries == null) {
+                            options.reuseGeometries = () => true;
+                        }
+                    }
+                };
                 if (params.manifest) {
                     const manifestData = params.manifest;
                     const xktFiles = manifestData.xktFiles;
@@ -128254,6 +128790,7 @@ class XKTLoaderPlugin extends Plugin {
                         error(`load(): Failed to load model manifest - manifest not valid`);
                         return;
                     }
+                    configureNavigation(manifestData);
                     const metaModelFiles = manifestData.metaModelFiles;
                     if (metaModelFiles) {
                         loadJSONs(metaModelFiles, () => {
@@ -128281,6 +128818,7 @@ class XKTLoaderPlugin extends Plugin {
                             error(`load(): Failed to load model manifest - manifest not valid`);
                             return;
                         }
+                        configureNavigation(manifestData);
                         const metaModelFiles = manifestData.metaModelFiles;
                         if (metaModelFiles) {
                             loadJSONs(metaModelFiles, () => {
@@ -134030,7 +134568,7 @@ class LASLoaderPlugin extends Plugin {
             const intensities = attributesIntensity.value;
             const colorsCompressedSize = intensities.length * 4;
             const colorsCompressed = new Uint8Array(colorsCompressedSize);
-            for (let i = 0, j = 0, len = intensities.length; i < len; i++, j += 4) {
+            for (let i = 0, j = 0, k = 0, len = intensities.length; i < len; i++, k += 3, j += 4) {
                 colorsCompressed[j + 0] = 0;
                 colorsCompressed[j + 1] = 0;
                 colorsCompressed[j + 2] = 0;

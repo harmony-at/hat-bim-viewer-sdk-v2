@@ -1,3 +1,4 @@
+import {uniquifyPositions} from "../calculateUniquePositions.js";
 import {ENTITY_FLAGS} from "../ENTITY_FLAGS.js";
 import {getColSilhEdgePickFlags, getRenderers, Layer} from "./Layer.js";
 
@@ -462,17 +463,27 @@ export class VBOLayer extends Layer {
 
         const pickColorsBuf = maybeCreateBuffer(buffer.pickColors.compileBuffer(Uint8Array), 4, gl.STATIC_DRAW, instancing);
 
+        // Flat shading needs only positions. Weld exact duplicates once, never replace the shape on zoom.
+        let geometry = instancedGeometry;
+        if (model._navigationLOD && instancing && !textureSet && !geometry.uvCompressed?.length &&
+            !geometry.colorsCompressed?.length && geometry.edgeIndices && geometry.indices?.length &&
+            (primitive === "solid" || primitive === "surface" || primitive === "triangles")) {
+            const [positionsCompressed, indices, edgeIndices] = uniquifyPositions(geometry);
+            geometry = {positionsCompressed, indices, edgeIndices};
+        }
+        // WebGL2 reserves 0xffff for primitive restart.
+        const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
         const edgeIndicesBuf = maybeCreateIndicesBuffer(instancing
-                                                        ? new Uint32Array(instancedGeometry.edgeIndices)
+                                                        ? new IndexArray(geometry.edgeIndices)
                                                         : buffer.edgeIndices.compileBuffer(Uint32Array));
 
         const indices = (instancing
-                         ? ((primitive !== "points") && instancedGeometry.indices && new Uint32Array(instancedGeometry.indices))
+                         ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
                          : buffer.indices.compileBuffer(Uint32Array));
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
 
         const positions = (instancing
-                           ? instancedGeometry.positionsCompressed
+                           ? geometry.positionsCompressed
                            : (positionsDecodeMatrix
                               ? buffer.positions.compileBuffer(Uint16Array)
                               : (quantizePositions(buffer.positions.compileBuffer(Float64Array), modelAABB, positionsDecodeMatrix = math.mat4()))));

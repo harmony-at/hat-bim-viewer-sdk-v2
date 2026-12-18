@@ -564,9 +564,8 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                                     }
                                     geometryArrays.geometryPositions = null;
                                 }
-                                
-                                geometryArraysCache[geometryId] = geometryArrays;
                             }
+                            geometryArraysCache[geometryId] = geometryArrays;
                         }
                     }
 

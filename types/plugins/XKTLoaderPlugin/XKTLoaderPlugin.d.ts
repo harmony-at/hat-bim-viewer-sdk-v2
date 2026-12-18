@@ -84,6 +84,8 @@ export declare type LoadXKTModel = {
      * to non-textured triangle meshes, and that VBOs are always used for meshes that have textures, line segments, or point
      * primitives. Only works while {@link DTX#enabled} is also ````true````. */
     dtxEnabled?: boolean;
+    /** Enable instancing and adaptive resolution for large IFC manifests. */
+    navigationLOD?: boolean;
     /** Specifies the rendering order for the model. This is used to control the order in which
      * SceneModels are drawn when they have transparent objects, to give control over the order in which those objects are blended within the transparent
      * render pass. */

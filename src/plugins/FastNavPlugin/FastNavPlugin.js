@@ -103,7 +103,7 @@ class FastNavPlugin extends Plugin {
      * @param {Boolean} [cfg.hideSAO=true] Whether to temporarily hide scalable ambient occlusion (SAO) whenever we interact with the Viewer.
      * @param {Boolean} [cfg.hideEdges=true] Whether to temporarily hide edges whenever we interact with the Viewer.
      * @param {Boolean} [cfg.hideTransparentObjects=false] Whether to temporarily hide transparent objects whenever we interact with the Viewer.
-     * @param {Number} [cfg.scaleCanvasResolution=false] Whether to temporarily down-scale the canvas resolution whenever we interact with the Viewer.
+     * @param {Boolean|"auto"} [cfg.scaleCanvasResolution=false] Downscale during navigation; "auto" only for large LOD models.
      * @param {Number} [cfg.defaultScaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we stop interacting with the Viewer.
      * @param {Number} [cfg.scaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we interact with the Viewer.
      * @param {Boolean} [cfg.delayBeforeRestore=true] Whether to temporarily have a delay before restoring normal rendering after we stop interacting with the Viewer.
@@ -119,7 +119,7 @@ class FastNavPlugin extends Plugin {
         this._hideSAO = cfg.hideSAO !== false;
         this._hideEdges = cfg.hideEdges !== false;
         this._hideTransparentObjects = !!cfg.hideTransparentObjects;
-        this._scaleCanvasResolution = !!cfg.scaleCanvasResolution;
+        this._scaleCanvasResolution = cfg.scaleCanvasResolution ?? false;
         this._defaultScaleCanvasResolutionFactor = cfg.defaultScaleCanvasResolutionFactor;
         this._scaleCanvasResolutionFactor = cfg.scaleCanvasResolutionFactor || 0.6;
         this._delayBeforeRestore = (cfg.delayBeforeRestore !== false);
@@ -139,9 +139,12 @@ class FastNavPlugin extends Plugin {
                 viewer.scene._renderer.setTransparentEnabled(!this._hideTransparentObjects);
                 viewer.scene._renderer.setEdgesEnabled(!this._hideEdges);
                 this._originalCanvasResolutionScale = viewer.scene.canvas.resolutionScale;
-                if (this._scaleCanvasResolution) {
-                    viewer.scene.canvas.resolutionScale = this._scaleCanvasResolutionFactor;
-                } else {
+                const scaleCanvas = this._scaleCanvasResolution === "auto"
+                    ? Object.values(viewer.scene.models).some(m => m._navigationLOD)
+                    : this._scaleCanvasResolution;
+                if (scaleCanvas) {
+                    viewer.scene.canvas.resolutionScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor);
+                } else if (this._defaultScaleCanvasResolutionFactor) {
                     viewer.scene.canvas.resolutionScale = this._defaultScaleCanvasResolutionFactor;
                 }
                 if (this._onMoved) {
@@ -299,7 +302,7 @@ class FastNavPlugin extends Plugin {
      *
      * The scaling factor is configured via {@link FastNavPlugin#scaleCanvasResolutionFactor}.
      *
-     * @return {Boolean} ````true```` if scaling the canvas resolution.
+     * @return {Boolean|"auto"} Canvas scaling mode.
      */
     get scaleCanvasResolution() {
         return this._scaleCanvasResolution;
@@ -312,7 +315,7 @@ class FastNavPlugin extends Plugin {
      *
      * The scaling factor is configured via {@link FastNavPlugin#scaleCanvasResolutionFactor}.
      *
-     * @param {Boolean} scaleCanvasResolution ````true```` to scale the canvas resolution.
+     * @param {Boolean|"auto"} scaleCanvasResolution Scale for all, none, or only large LOD models.
      */
     set scaleCanvasResolution(scaleCanvasResolution) {
         this._scaleCanvasResolution = scaleCanvasResolution;
