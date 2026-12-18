@@ -2940,7 +2940,8 @@ export class SceneModel extends Component {
                         countIndices += geometry.positions ? geometry.positions.length : geometry.positionsCompressed.length;
                         break;
                 }
-                return Math.round(countIndices);
+                // Three position components per point.
+                return Math.round(countIndices / 3);
             case "lines":
             case "line-strip":
                 switch (cfg.type) {

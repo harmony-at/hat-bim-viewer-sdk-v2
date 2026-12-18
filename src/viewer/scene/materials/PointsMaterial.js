@@ -109,7 +109,9 @@ class PointsMaterial extends Material {
             maxPerspectivePointSize: null,
             filterIntensity: null,
             minIntensity: null,
-            maxIntensity: null
+            maxIntensity: null,
+            renderFraction: 1.0,
+            densityDistance: 0
         });
 
         if (cfg.preset) { // Apply preset then override with configs where provided
@@ -344,6 +346,68 @@ class PointsMaterial extends Material {
      */
     get maxIntensity() {
         return this._state.maxIntensity;
+    }
+
+    /**
+     * Sets the fraction of points that are rendered, in the range ````[0..1]````.
+     *
+     * Each point is kept or dropped by a hash of its vertex index, so a fraction below ````1```` draws an even,
+     * stable subsample of every point cloud. Used to hold point clouds within a point budget. Not part of
+     * {@link PointsMaterial#hash}, so changing it never recompiles shaders.
+     *
+     * Default value is ````1````.
+     *
+     * @type {Number}
+     */
+    set renderFraction(value) {
+        value = (value !== undefined && value !== null) ? Math.min(1, Math.max(0, value)) : 1.0;
+        if (this._state.renderFraction === value) {
+            return;
+        }
+        this._state.renderFraction = value;
+        this.glRedraw();
+    }
+
+    /**
+     * Gets the fraction of points that are rendered.
+     *
+     * Default value is ````1````.
+     *
+     * @type {Number}
+     */
+    get renderFraction() {
+        return this._state.renderFraction;
+    }
+
+    /**
+     * Sets the distance, in World-space units, within which every point is rendered.
+     *
+     * Beyond this distance the share of points rendered falls with the square of the distance from the eye, which keeps
+     * the number of points per pixel roughly even. Combined with {@link PointsMaterial#renderFraction}. ````0```` renders
+     * points at every distance. Not part of {@link PointsMaterial#hash}, so changing it never recompiles shaders.
+     *
+     * Default value is ````0````.
+     *
+     * @type {Number}
+     */
+    set densityDistance(value) {
+        value = (value !== undefined && value !== null && value > 0) ? value : 0;
+        if (this._state.densityDistance === value) {
+            return;
+        }
+        this._state.densityDistance = value;
+        this.glRedraw();
+    }
+
+    /**
+     * Gets the distance within which every point is rendered.
+     *
+     * Default value is ````0````.
+     *
+     * @type {Number}
+     */
+    get densityDistance() {
+        return this._state.densityDistance;
     }
 
     /**
