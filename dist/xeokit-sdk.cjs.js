@@ -1,11 +1,11 @@
 /**
- * xeokit-sdk v2.6.119
- *  Commit: b1a6e35a30fb041c4fca9accb51ca784d1d2a817
- *  Built: 2026-12-18T16:52:46.658Z
+ * xeokit-sdk v2.6.120
+ *  Commit: 0fc792b37f30ada74c6088b4e7198dc36a164591
+ *  Built: 2026-12-21T19:22:48.101Z
  */
 
 if (typeof window !== 'undefined') {
-    window.__XEOKIT__ = { version: '2.6.119', commit: 'b1a6e35a30fb041c4fca9accb51ca784d1d2a817', built: '2026-12-18T16:52:46.658Z' };
+    window.__XEOKIT__ = { version: '2.6.120', commit: '0fc792b37f30ada74c6088b4e7198dc36a164591', built: '2026-12-21T19:22:48.101Z' };
 }
 
 'use strict';
@@ -8244,6 +8244,7 @@ function loadJSON(url, ok, err) {
         err(event);
     }, false);
     request.send(null);
+    return request;
 }
 
 /**
@@ -8291,6 +8292,7 @@ function loadArraybuffer$1(url, ok, err) {
             }
         };
         request.send(null);
+        return request;
     }
 }
 
@@ -32246,7 +32248,8 @@ const getRenderers = (function() {
                                                 projMatrix:       projMatrix,
                                                 viewMatrix:       math.compareVec3(rtcOrigin, vec3zero) ? viewMatrix : createRTCViewMat(viewMatrix, rtcOrigin, tempMat4$2),
                                                 viewNormalMatrix: viewParams.viewNormalMatrix,
-                                                eye:              viewParams.eye
+                                                eye:              viewParams.eye,
+                                                navigation: layer._navigationColor
                                             });
 
                                         if (incrementDrawState) {
@@ -32510,7 +32513,10 @@ class Layer {
                                  ? saoRenderer["texture"][(this.layerTextureSet && (typeof(this.layerTextureSet.alphaCutoff) === "number")) ? "alphaCutoff+" : "alphaCutoff-"]
                                  : saoRenderer["vertex"]));
             const pass = renderOpaque ? RENDER_PASSES.COLOR_OPAQUE : RENDER_PASSES.COLOR_TRANSPARENT;
+            const scene = this.model.scene;
+            this._navigationColor = (this.model._loadingLOD || scene._fastNavigation) && !scene._measuring && !scene.viewer._snapshotBegun;
             this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            this._navigationColor = false;
         }
     }
 
@@ -33863,7 +33869,7 @@ function setMaxNumberOfPositions(maxPositions) {
  *
  * @param {{positionsCompressed: number[],indices: number[], edgeIndices: number[]}} mesh The input mesh to process, with `positionsCompressed`, `indices` and `edgeIndices` keys.
  *
- * @returns {[Uint16Array, Uint32Array, Uint32Array]} An array with 3 elements: 0 => the uniquified positionsCompressed; 1 and 2 => the remapped edges and edgeIndices arrays
+ * @returns {[Uint16Array, Uint32Array, Uint32Array, Uint32Array|undefined]} Positions and remapped full, edge and optional navigation indices.
  */
 function uniquifyPositions(mesh) {
     const _positions = mesh.positionsCompressed;
@@ -33923,7 +33929,8 @@ function uniquifyPositions(mesh) {
         newEdgeIndices[i] = remappings [_edgeIndices[i]];
     }
 
-    return [newPositions, newIndices, newEdgeIndices];
+    const navigation = mesh.navigationIndices?.map(i => remappings[i]);
+    return [newPositions, newIndices, newEdgeIndices, navigation];
 }
 
 const translate$1 = math.mat4();
@@ -34240,6 +34247,7 @@ class VBOLayer extends Layer {
                 : {
                     positions:             attribute(),
                     indices:               attribute(), // used for non-points
+                    ...(model._navigationLOD ? {navigationIndices: attribute()} : {}),
                     uv:                    attribute(), // used for triangulated
                     normals:               attribute(), // used for triangulated
                     edgeIndices:           attribute(), // used for triangulated
@@ -34359,6 +34367,7 @@ class VBOLayer extends Layer {
             const indices = cfg.indices;
             if (indices) {
                 buffer.indices.append(indices, 1, 1.0, vertsBaseIndex);
+                if (buffer.navigationIndices) buffer.navigationIndices.append(cfg.navigationIndices || indices, 1, 1, vertsBaseIndex);
             }
 
             const normalsCompressed = cfg.normalsCompressed;
@@ -34539,8 +34548,8 @@ class VBOLayer extends Layer {
         if (model._navigationLOD && instancing && !textureSet && !geometry.uvCompressed?.length &&
             !geometry.colorsCompressed?.length && geometry.edgeIndices && geometry.indices?.length &&
             (primitive === "solid" || primitive === "surface" || primitive === "triangles")) {
-            const [positionsCompressed, indices, edgeIndices] = uniquifyPositions(geometry);
-            geometry = {positionsCompressed, indices, edgeIndices};
+            const [positionsCompressed, indices, edgeIndices, navigationIndices] = uniquifyPositions(geometry);
+            geometry = {positionsCompressed, indices, edgeIndices, navigationIndices};
         }
         // WebGL2 reserves 0xffff for primitive restart.
         const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
@@ -34552,6 +34561,10 @@ class VBOLayer extends Layer {
                          ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
                          : buffer.indices.compileBuffer(Uint32Array));
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
+        const navigationBuf = instancing
+            ? geometry.navigationIndices && maybeCreateIndicesBuffer(new IndexArray(geometry.navigationIndices))
+            : buffer.navigationIndices && buffer.navigationIndices.length() < indices.length &&
+              maybeCreateIndicesBuffer(buffer.navigationIndices.compileBuffer(Uint32Array));
 
         const positions = (instancing
                            ? geometry.positionsCompressed
@@ -34920,7 +34933,9 @@ class VBOLayer extends Layer {
                         drawCallCache[attributesHash] = [ null, null, null ];
                     }
                     const inputsCache = drawCallCache[attributesHash];
-                    const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : 2;
+                    // Separate VAOs: never change the element buffer used for exact picking or snapshots.
+                    const reduced = navigationBuf && viewState.navigation && !subGeometry;
+                    const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : reduced ? 3 : 2;
                     if (! inputsCache[cacheKey]) {
                         const vao = gl.createVertexArray();
                         gl.bindVertexArray(vao);
@@ -34976,7 +34991,7 @@ class VBOLayer extends Layer {
                                 } else if (subGeometry) {
                                     return edgeIndicesBuf ? elementsDrawer(gl.LINES, edgeIndicesBuf) : (() => { });
                                 } else {
-                                    return elementsDrawer(gl.TRIANGLES, indicesBuf);
+                                    return elementsDrawer(gl.TRIANGLES, reduced ? navigationBuf : indicesBuf);
                                 }
                             }
                         })();
@@ -40450,7 +40465,7 @@ class SceneModel extends Component {
         // Hardware instancing shares the full mesh instead of expanding each copy into DTX triangles.
         const useInstancing = this._navigationLOD && instancing && cfg.geometry.positionsCompressed &&
             cfg.geometry.indices?.length >= 3 * 96;
-        const useDTX = this._dtxEnabled && isTriangular && !textureSetId && !useInstancing;
+        const useDTX = this._dtxEnabled && isTriangular && !textureSetId && !useInstancing && !cfg.navigationIndices;
 
         cfg.origin = cfg.origin ? math.addVec3(this._origin, cfg.origin, math.vec3()) : this._origin;
 
@@ -112293,6 +112308,7 @@ class FastNavPlugin extends Plugin {
                     this._onStopped = this._onMoved();
                 }
 
+                viewer.scene._fastNavigation = true;
                 fastMode = true;
             }
         };
@@ -112307,6 +112323,8 @@ class FastNavPlugin extends Plugin {
             if (this._onStopped) {
                 this._onStopped();
             }
+            viewer.scene._fastNavigation = false;
+            viewer.scene.glRedraw();
             fastMode = false;
         };
 
@@ -112581,6 +112599,7 @@ class FastNavPlugin extends Plugin {
      * Destroys this plugin.
      */
     destroy() {
+        this.viewer.scene._fastNavigation = false;
         this.viewer.scene.camera.off(this._onCameraMatrix);
         this.viewer.scene.canvas.off(this._onCanvasBoundary);
         this.viewer.scene.input.off(this._onSceneMouseDown);
@@ -122511,7 +122530,7 @@ class XKTDefaultDataSource {
      * @param {Function} error Fired on error while loading the manifest JSON asset.
      */
     getManifest(manifestSrc, ok, error) {
-        utils.loadJSON(this._cacheBusterURL(manifestSrc),
+        return utils.loadJSON(this._cacheBusterURL(manifestSrc),
             (json) => {
                 ok(json);
             },
@@ -122528,7 +122547,7 @@ class XKTDefaultDataSource {
      * @param {Function} error Fired on error while loading the metamodel JSON asset.
      */
     getMetaModel(metaModelSrc, ok, error) {
-        utils.loadJSON(this._cacheBusterURL(metaModelSrc),
+        return utils.loadJSON(this._cacheBusterURL(metaModelSrc),
             (json) => {
                 ok(json);
             },
@@ -122582,6 +122601,60 @@ class XKTDefaultDataSource {
                 }
             };
             request.send(null);
+            return request;
+        }
+    }
+}
+
+// Keep downloads bounded and ordered, even when the first response is the slowest.
+async function loadManifestParts({files, parts, ifc, request, metadata, parse, model, signal}) {
+    const pending = [];
+    const limit = ifc ? 4 : 1;
+    const budget = 16 * 1024 * 1024;
+    let reserved = 0;
+    let next = 0;
+    function fill() {
+        while (!signal.aborted && pending.length < limit && next < files.length) {
+            const part = parts?.[next];
+            const size = part?.src === files[next] && Number.isSafeInteger(part.bytes) && part.bytes > 0 ? part.bytes : budget / limit;
+            if (pending.length && reserved + size > budget) break;
+            const index = next++;
+            reserved += size;
+            // A later request can fail before its turn. Observe it immediately.
+            const entry = {size, ready: false};
+            entry.response = request(files[index]).then(buffer => {
+                entry.ready = true;
+                return {buffer};
+            }, error => ({error}));
+            pending.push(entry);
+        }
+    }
+    if (ifc) fill();
+    await metadata;
+    if (!ifc) fill();
+    let count = 0;
+    let bytes = 0;
+    let start = performance.now();
+    while (pending.length && !signal.aborted) {
+        const {response, size} = pending.shift();
+        const result = await response;
+        if (signal.aborted) return;
+        if ('error' in result) throw result.error;
+        reserved -= size;
+        if (ifc) fill();
+        await parse(result.buffer);
+        if (signal.aborted) return;
+        bytes += result.buffer.byteLength;
+        count++;
+        // A network wait can span a frame. Never expose unfinalized layers to the renderer.
+        if (!ifc || !pending[0]?.ready || count >= 4 || bytes >= 512 * 1024 || performance.now() - start >= 8) {
+            model.preFinalize();
+            count = bytes = 0;
+            if (pending.length || next < files.length) {
+                await new Promise(resolve => setTimeout(resolve, 0));
+                if (!ifc) fill();
+            }
+            start = performance.now();
         }
     }
 }
@@ -127017,6 +127090,15 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
     const modelPartId = manifestCtx.getNextId();
 
     const metadata = inflatedData.metadata;
+    const rootData = metadata?.metaObjects?.[0]?.external;
+    const navigation = sceneModel._navigationLOD && rootData?.navigation;
+    if (navigation) delete rootData.navigation;
+    function navigationIndices(index, positions, full) {
+        const lod = navigation && navigation[index];
+        if (!Array.isArray(lod) || !positions || !full || !lod.length || lod.length >= full.length || lod.length % 3 ||
+            !lod.every(i => Number.isInteger(i) && i >= 0 && i < positions.length / 3)) return null;
+        return Uint32Array.from(lod);
+    }
     const textureData = inflatedData.textureData;
     const eachTextureDataPortion = inflatedData.eachTextureDataPortion;
     const eachTextureAttributes = inflatedData.eachTextureAttributes;
@@ -127430,6 +127512,7 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                             if (!geometryCreatedInTile[geometryId]) {
                                 let geometryCfg = {
                                     id: geometryId,
+                                    navigationIndices: navigationIndices(geometryIndex, geometryArrays.geometryPositions, geometryArrays.geometryIndices),
                                     primitive: geometryArrays.primitiveName,
                                     normalsCompressed: geometryArrays.geometryNormals,
                                     uv: geometryArrays.geometryUVs,
@@ -127560,6 +127643,7 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                             uv: geometryUVs && geometryUVs.length > 0 ? geometryUVs : null,
                             colorsCompressed: geometryColors,
                             indices: geometryIndices,
+                            navigationIndices: navigationIndices(geometryIndex, geometryPositions, geometryIndices),
                             edgeIndices: geometryEdgeIndices,
                             color: meshColor,
                             metallic: meshMetallic,
@@ -128718,130 +128802,89 @@ class XKTLoaderPlugin extends Plugin {
                 this._parseModel(params.xkt, options, sceneModel, metaModel, manifestCtx);
                 finish();
             } else if (params.manifestSrc || params.manifest) {
+                options.manifest = true;
                 const baseDir = params.manifestSrc ? getBaseDirectory$1(params.manifestSrc) : "";
-                const loadJSONs = (metaDataFiles, done, error) => {
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= metaDataFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getMetaModel(`${baseDir}${metaDataFiles[i]}`, (metaModelData) => {
-                                metaModel.loadData(metaModelData, {
-                                    includeTypes: includeTypes,
-                                    excludeTypes: excludeTypes,
-                                    globalizeObjectIds: options.globalizeObjectIds
-                                });
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
+                const controller = new AbortController();
+                const {signal} = controller;
+                const onDestroy = sceneModel.on("destroyed", () => {
+                    controller.abort();
+                    this.viewer.scene.canvas.spinner.processes--;
+                    if (loadIntoMetaScene) this.viewer.metaScene.destroyMetaModel(modelId);
+                });
+                const request = (method, src) => new Promise((resolve, reject) => {
+                    const abort = () => {
+                        handle?.abort?.();
+                        reject(signal.reason);
                     };
-                    loadNext();
-                };
-                const loadXKTs_excludeTheirMetaModels = (xktFiles, done, error) => { // Load XKTs, ignore metamodels in the XKT
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= xktFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getXKT(`${baseDir}${xktFiles[i]}`, (arrayBuffer) => {
-                                this._parseModel(arrayBuffer, options, sceneModel, null /* Ignore metamodel in XKT */, manifestCtx);
-                                sceneModel.preFinalize();
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
+                    const settle = callback => value => {
+                        signal.removeEventListener("abort", abort);
+                        callback(value);
                     };
-                    loadNext();
-                };
-                const loadXKTs_includeTheirMetaModels = (xktFiles, done, error) => { // Load XKTs, parse metamodels from the XKT
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= xktFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getXKT(`${baseDir}${xktFiles[i]}`, (arrayBuffer) => {
-                                this._parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx);
-                                sceneModel.preFinalize();
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
-                    };
-                    loadNext();
-                };
-                const configureNavigation = manifest => {
-                    if (params.navigationLOD && manifest.converterApplication === "convert-ifc-batched") {
-                        // Older manifests only report the number of input objects per part.
+                    let handle;
+                    if (signal.aborted) return reject(signal.reason);
+                    signal.addEventListener("abort", abort, {once: true});
+                    handle = this._dataSource[method](src, settle(resolve), settle(reject));
+                });
+                const loadManifest = async () => {
+                    const manifest = params.manifest || await request("getManifest", params.manifestSrc);
+                    if (signal.aborted) return;
+                    const files = manifest?.xktFiles;
+                    if (!Array.isArray(files) || !files.length) throw new Error("Invalid XKT manifest");
+                    const ifc = manifest.converterApplication === "convert-ifc-batched";
+                    if (ifc && params.navigationLOD) {
                         sceneModel._navigationLOD = manifest.renderTriangles != null
-                            ? manifest.renderTriangles >= 5000000
-                            : manifest.xktFiles.length * manifest.batchSize >= 50000;
-                        if (sceneModel._navigationLOD && reuseGeometries == null) {
-                            options.reuseGeometries = () => true;
-                        }
+                            ? manifest.renderTriangles >= 5000000 : files.length * manifest.batchSize >= 50000;
+                        sceneModel._loadingLOD = sceneModel._navigationLOD;
+                        if (sceneModel._navigationLOD && reuseGeometries == null) options.reuseGeometries = () => true;
                     }
-                };
-                if (params.manifest) {
-                    const manifestData = params.manifest;
-                    const xktFiles = manifestData.xktFiles;
-                    if (!xktFiles || xktFiles.length === 0) {
-                        error(`load(): Failed to load model manifest - manifest not valid`);
-                        return;
-                    }
-                    configureNavigation(manifestData);
-                    const metaModelFiles = manifestData.metaModelFiles;
-                    if (metaModelFiles) {
-                        loadJSONs(metaModelFiles, () => {
-                            loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                        }, error);
-                    } else if (params.metadataSrc) {
-                        this._dataSource.getMetaModel(params.metadataSrc, (metaModelData) => {
-                            metaModel.loadData(metaModelData, {
-                                includeTypes: includeTypes,
-                                excludeTypes: excludeTypes,
-                                globalizeObjectIds: options.globalizeObjectIds
-                            });
-                            loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                        }, error);
+                    params.onManifest?.(manifest, sceneModel);
+                    if (signal.aborted) return;
+                    let parts = manifest.parts;
+                    // Only rank untransformed IFC parts. Never omit geometry needed by tools or later viewpoints.
+                    if (ifc && !params.origin && !params.matrix && !params.rotation && !params.scale &&
+                        Array.isArray(parts) && parts.length === files.length && parts.every((p, i) => p?.src === files[i])) {
+                        const camera = this.viewer.scene.camera;
+                        const frustum = new Frustum$1();
+                        setFrustum(frustum, camera.viewMatrix, camera.projMatrix);
+                        const rank = p => p.aabb?.length === 6 && frustumIntersectsAABB3(frustum, p.aabb) === Frustum$1.OUTSIDE ? 1 : 0;
+                        parts = [...parts].sort((a, b) => rank(a) - rank(b));
                     } else {
-                        loadXKTs_includeTheirMetaModels(xktFiles, finish, error);
+                        parts = null;
                     }
-                } else {
-                    this._dataSource.getManifest(params.manifestSrc, (manifestData) => {
-                        if (sceneModel.destroyed) {
-                            return;
+                    if (params.metadataSrc) {
+                        metaModel.metadataSrc = params.metadataSrc;
+                        metaModel.propertySignal = signal;
+                        sceneModel.once("destroyed", () => controller.abort());
+                    }
+                    const sources = manifest.metaModelFiles?.length ? manifest.metaModelFiles.map(file => baseDir + file) : (params.metadataSrc ? [params.metadataSrc] : []);
+                    const loadMetadata = async () => {
+                        for (const src of sources) {
+                            const data = await request("getMetaModel", src);
+                            if (signal.aborted) return;
+                            metaModel.loadData(data, {includeTypes, excludeTypes, globalizeObjectIds: options.globalizeObjectIds});
                         }
-                        const xktFiles = manifestData.xktFiles;
-                        if (!xktFiles || xktFiles.length === 0) {
-                            error(`load(): Failed to load model manifest - manifest not valid`);
-                            return;
-                        }
-                        configureNavigation(manifestData);
-                        const metaModelFiles = manifestData.metaModelFiles;
-                        if (metaModelFiles) {
-                            loadJSONs(metaModelFiles, () => {
-                                loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                            }, error);
-                        } else if (params.metadataSrc) {
-                            this._dataSource.getMetaModel(params.metadataSrc, (metaModelData) => {
-                                metaModel.loadData(metaModelData, {
-                                    includeTypes: includeTypes,
-                                    excludeTypes: excludeTypes,
-                                    globalizeObjectIds: options.globalizeObjectIds
-                                });
-                                loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                            }, error);
-                        } else {
-                            loadXKTs_includeTheirMetaModels(xktFiles, finish, error);
-                        }
-                    }, error);
-                }
+                    };
+                    await loadManifestParts({
+                        files: parts ? parts.map(p => p.src) : files, parts, ifc, model: sceneModel, signal,
+                        metadata: loadMetadata(),
+                        request: file => request("getXKT", baseDir + file),
+                        parse: buffer => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx)
+                    });
+                    if (signal.aborted) return;
+                    if (sceneModel._loadingLOD) {
+                        sceneModel._loadingLOD = false;
+                        sceneModel.glRedraw();
+                    }
+                    finish();
+                    sceneModel.off(onDestroy);
+                };
+                loadManifest().catch(err => {
+                    if (signal.aborted) return;
+                    controller.abort();
+                    sceneModel.off(onDestroy);
+                    if (loadIntoMetaScene) this.viewer.metaScene.destroyMetaModel(modelId);
+                    try { error(err?.message || String(err)); } finally { sceneModel.destroy(); }
+                });
             }
         }
 
@@ -128867,6 +128910,7 @@ class XKTLoaderPlugin extends Plugin {
         const zipped = (xktVersion < 11) || ((xktVersion >= 12) && (firstUint >>> 31));
         const parser = parsers[xktVersion];
         if (!parser) {
+            if (options.manifest) throw new Error("Unsupported .XKT file version: " + xktVersion);
             this.error("Unsupported .XKT file version: " + xktVersion + " - this XKTLoaderPlugin supports versions " + Object.keys(parsers));
             return;
         }

@@ -2702,7 +2702,7 @@ export class SceneModel extends Component {
         // Hardware instancing shares the full mesh instead of expanding each copy into DTX triangles.
         const useInstancing = this._navigationLOD && instancing && cfg.geometry.positionsCompressed &&
             cfg.geometry.indices?.length >= 3 * 96;
-        const useDTX = this._dtxEnabled && isTriangular && !textureSetId && !useInstancing;
+        const useDTX = this._dtxEnabled && isTriangular && !textureSetId && !useInstancing && !cfg.navigationIndices;
 
         cfg.origin = cfg.origin ? math.addVec3(this._origin, cfg.origin, math.vec3()) : this._origin;
 

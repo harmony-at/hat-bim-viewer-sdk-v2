@@ -62,7 +62,7 @@ function setMaxNumberOfPositions(maxPositions) {
  *
  * @param {{positionsCompressed: number[],indices: number[], edgeIndices: number[]}} mesh The input mesh to process, with `positionsCompressed`, `indices` and `edgeIndices` keys.
  *
- * @returns {[Uint16Array, Uint32Array, Uint32Array]} An array with 3 elements: 0 => the uniquified positionsCompressed; 1 and 2 => the remapped edges and edgeIndices arrays
+ * @returns {[Uint16Array, Uint32Array, Uint32Array, Uint32Array|undefined]} Positions and remapped full, edge and optional navigation indices.
  */
 export function uniquifyPositions(mesh) {
     const _positions = mesh.positionsCompressed;
@@ -122,5 +122,6 @@ export function uniquifyPositions(mesh) {
         newEdgeIndices[i] = remappings [_edgeIndices[i]];
     }
 
-    return [newPositions, newIndices, newEdgeIndices];
+    const navigation = mesh.navigationIndices?.map(i => remappings[i]);
+    return [newPositions, newIndices, newEdgeIndices, navigation];
 }

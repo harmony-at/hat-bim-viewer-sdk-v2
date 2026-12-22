@@ -183,6 +183,7 @@ function loadJSON(url, ok, err) {
         err(event);
     }, false);
     request.send(null);
+    return request;
 }
 
 /**
@@ -230,6 +231,7 @@ function loadArraybuffer(url, ok, err) {
             }
         };
         request.send(null);
+        return request;
     }
 }
 

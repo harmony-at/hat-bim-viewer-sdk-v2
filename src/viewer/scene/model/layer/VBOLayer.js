@@ -169,6 +169,7 @@ export class VBOLayer extends Layer {
                 : {
                     positions:             attribute(),
                     indices:               attribute(), // used for non-points
+                    ...(model._navigationLOD ? {navigationIndices: attribute()} : {}),
                     uv:                    attribute(), // used for triangulated
                     normals:               attribute(), // used for triangulated
                     edgeIndices:           attribute(), // used for triangulated
@@ -288,6 +289,7 @@ export class VBOLayer extends Layer {
             const indices = cfg.indices;
             if (indices) {
                 buffer.indices.append(indices, 1, 1.0, vertsBaseIndex);
+                if (buffer.navigationIndices) buffer.navigationIndices.append(cfg.navigationIndices || indices, 1, 1, vertsBaseIndex);
             }
 
             const normalsCompressed = cfg.normalsCompressed;
@@ -468,8 +470,8 @@ export class VBOLayer extends Layer {
         if (model._navigationLOD && instancing && !textureSet && !geometry.uvCompressed?.length &&
             !geometry.colorsCompressed?.length && geometry.edgeIndices && geometry.indices?.length &&
             (primitive === "solid" || primitive === "surface" || primitive === "triangles")) {
-            const [positionsCompressed, indices, edgeIndices] = uniquifyPositions(geometry);
-            geometry = {positionsCompressed, indices, edgeIndices};
+            const [positionsCompressed, indices, edgeIndices, navigationIndices] = uniquifyPositions(geometry);
+            geometry = {positionsCompressed, indices, edgeIndices, navigationIndices};
         }
         // WebGL2 reserves 0xffff for primitive restart.
         const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
@@ -481,6 +483,10 @@ export class VBOLayer extends Layer {
                          ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
                          : buffer.indices.compileBuffer(Uint32Array));
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
+        const navigationBuf = instancing
+            ? geometry.navigationIndices && maybeCreateIndicesBuffer(new IndexArray(geometry.navigationIndices))
+            : buffer.navigationIndices && buffer.navigationIndices.length() < indices.length &&
+              maybeCreateIndicesBuffer(buffer.navigationIndices.compileBuffer(Uint32Array));
 
         const positions = (instancing
                            ? geometry.positionsCompressed
@@ -849,7 +855,9 @@ export class VBOLayer extends Layer {
                         drawCallCache[attributesHash] = [ null, null, null ];
                     }
                     const inputsCache = drawCallCache[attributesHash];
-                    const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : 2;
+                    // Separate VAOs: never change the element buffer used for exact picking or snapshots.
+                    const reduced = navigationBuf && viewState.navigation && !subGeometry;
+                    const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : reduced ? 3 : 2;
                     if (! inputsCache[cacheKey]) {
                         const vao = gl.createVertexArray();
                         gl.bindVertexArray(vao);
@@ -905,7 +913,7 @@ export class VBOLayer extends Layer {
                                 } else if (subGeometry) {
                                     return edgeIndicesBuf ? elementsDrawer(gl.LINES, edgeIndicesBuf) : (() => { });
                                 } else {
-                                    return elementsDrawer(gl.TRIANGLES, indicesBuf);
+                                    return elementsDrawer(gl.TRIANGLES, reduced ? navigationBuf : indicesBuf);
                                 }
                             }
                         })();

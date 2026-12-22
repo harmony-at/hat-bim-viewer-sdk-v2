@@ -2,6 +2,8 @@ import { utils } from "../../viewer/scene/utils.js"
 import { SceneModel } from "../../viewer/scene/model/index.js";
 import { MetaModel } from "../../viewer/metadata/MetaModel.js";
 import { Plugin } from "../../viewer/Plugin.js";
+import { Frustum, setFrustum, frustumIntersectsAABB3 } from "../../viewer/scene/math/Frustum.js";
+import { loadManifestParts } from "./loadManifestParts.js";
 import { XKTDefaultDataSource } from "./XKTDefaultDataSource.js";
 import { IFCObjectDefaults } from "../../viewer/metadata/IFCObjectDefaults.js";
 
@@ -1102,130 +1104,89 @@ class XKTLoaderPlugin extends Plugin {
                 this._parseModel(params.xkt, options, sceneModel, metaModel, manifestCtx);
                 finish();
             } else if (params.manifestSrc || params.manifest) {
+                options.manifest = true;
                 const baseDir = params.manifestSrc ? getBaseDirectory(params.manifestSrc) : "";
-                const loadJSONs = (metaDataFiles, done, error) => {
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= metaDataFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getMetaModel(`${baseDir}${metaDataFiles[i]}`, (metaModelData) => {
-                                metaModel.loadData(metaModelData, {
-                                    includeTypes: includeTypes,
-                                    excludeTypes: excludeTypes,
-                                    globalizeObjectIds: options.globalizeObjectIds
-                                });
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
-                    }
-                    loadNext();
-                }
-                const loadXKTs_excludeTheirMetaModels = (xktFiles, done, error) => { // Load XKTs, ignore metamodels in the XKT
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= xktFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getXKT(`${baseDir}${xktFiles[i]}`, (arrayBuffer) => {
-                                this._parseModel(arrayBuffer, options, sceneModel, null /* Ignore metamodel in XKT */, manifestCtx);
-                                sceneModel.preFinalize();
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
-                    }
-                    loadNext();
-                };
-                const loadXKTs_includeTheirMetaModels = (xktFiles, done, error) => { // Load XKTs, parse metamodels from the XKT
-                    let i = 0;
-                    const loadNext = () => {
-                        if (sceneModel.destroyed) {
-                            done();
-                        } else if (i >= xktFiles.length) {
-                            done();
-                        } else {
-                            this._dataSource.getXKT(`${baseDir}${xktFiles[i]}`, (arrayBuffer) => {
-                                this._parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx);
-                                sceneModel.preFinalize();
-                                i++;
-                                this.scheduleTask(loadNext, 200);
-                            }, error);
-                        }
-                    }
-                    loadNext();
-                };
-                const configureNavigation = manifest => {
-                    if (params.navigationLOD && manifest.converterApplication === "convert-ifc-batched") {
-                        // Older manifests only report the number of input objects per part.
+                const controller = new AbortController();
+                const {signal} = controller;
+                const onDestroy = sceneModel.on("destroyed", () => {
+                    controller.abort();
+                    this.viewer.scene.canvas.spinner.processes--;
+                    if (loadIntoMetaScene) this.viewer.metaScene.destroyMetaModel(modelId);
+                });
+                const request = (method, src) => new Promise((resolve, reject) => {
+                    const abort = () => {
+                        handle?.abort?.();
+                        reject(signal.reason);
+                    };
+                    const settle = callback => value => {
+                        signal.removeEventListener("abort", abort);
+                        callback(value);
+                    };
+                    let handle;
+                    if (signal.aborted) return reject(signal.reason);
+                    signal.addEventListener("abort", abort, {once: true});
+                    handle = this._dataSource[method](src, settle(resolve), settle(reject));
+                });
+                const loadManifest = async () => {
+                    const manifest = params.manifest || await request("getManifest", params.manifestSrc);
+                    if (signal.aborted) return;
+                    const files = manifest?.xktFiles;
+                    if (!Array.isArray(files) || !files.length) throw new Error("Invalid XKT manifest");
+                    const ifc = manifest.converterApplication === "convert-ifc-batched";
+                    if (ifc && params.navigationLOD) {
                         sceneModel._navigationLOD = manifest.renderTriangles != null
-                            ? manifest.renderTriangles >= 5000000
-                            : manifest.xktFiles.length * manifest.batchSize >= 50000;
-                        if (sceneModel._navigationLOD && reuseGeometries == null) {
-                            options.reuseGeometries = () => true;
-                        }
+                            ? manifest.renderTriangles >= 5000000 : files.length * manifest.batchSize >= 50000;
+                        sceneModel._loadingLOD = sceneModel._navigationLOD;
+                        if (sceneModel._navigationLOD && reuseGeometries == null) options.reuseGeometries = () => true;
                     }
-                };
-                if (params.manifest) {
-                    const manifestData = params.manifest;
-                    const xktFiles = manifestData.xktFiles;
-                    if (!xktFiles || xktFiles.length === 0) {
-                        error(`load(): Failed to load model manifest - manifest not valid`);
-                        return;
-                    }
-                    configureNavigation(manifestData);
-                    const metaModelFiles = manifestData.metaModelFiles;
-                    if (metaModelFiles) {
-                        loadJSONs(metaModelFiles, () => {
-                            loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                        }, error);
-                    } else if (params.metadataSrc) {
-                        this._dataSource.getMetaModel(params.metadataSrc, (metaModelData) => {
-                            metaModel.loadData(metaModelData, {
-                                includeTypes: includeTypes,
-                                excludeTypes: excludeTypes,
-                                globalizeObjectIds: options.globalizeObjectIds
-                            });
-                            loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                        }, error);
+                    params.onManifest?.(manifest, sceneModel);
+                    if (signal.aborted) return;
+                    let parts = manifest.parts;
+                    // Only rank untransformed IFC parts. Never omit geometry needed by tools or later viewpoints.
+                    if (ifc && !params.origin && !params.matrix && !params.rotation && !params.scale &&
+                        Array.isArray(parts) && parts.length === files.length && parts.every((p, i) => p?.src === files[i])) {
+                        const camera = this.viewer.scene.camera;
+                        const frustum = new Frustum();
+                        setFrustum(frustum, camera.viewMatrix, camera.projMatrix);
+                        const rank = p => p.aabb?.length === 6 && frustumIntersectsAABB3(frustum, p.aabb) === Frustum.OUTSIDE ? 1 : 0;
+                        parts = [...parts].sort((a, b) => rank(a) - rank(b));
                     } else {
-                        loadXKTs_includeTheirMetaModels(xktFiles, finish, error);
+                        parts = null;
                     }
-                } else {
-                    this._dataSource.getManifest(params.manifestSrc, (manifestData) => {
-                        if (sceneModel.destroyed) {
-                            return;
+                    if (params.metadataSrc) {
+                        metaModel.metadataSrc = params.metadataSrc;
+                        metaModel.propertySignal = signal;
+                        sceneModel.once("destroyed", () => controller.abort());
+                    }
+                    const sources = manifest.metaModelFiles?.length ? manifest.metaModelFiles.map(file => baseDir + file) : (params.metadataSrc ? [params.metadataSrc] : []);
+                    const loadMetadata = async () => {
+                        for (const src of sources) {
+                            const data = await request("getMetaModel", src);
+                            if (signal.aborted) return;
+                            metaModel.loadData(data, {includeTypes, excludeTypes, globalizeObjectIds: options.globalizeObjectIds});
                         }
-                        const xktFiles = manifestData.xktFiles;
-                        if (!xktFiles || xktFiles.length === 0) {
-                            error(`load(): Failed to load model manifest - manifest not valid`);
-                            return;
-                        }
-                        configureNavigation(manifestData);
-                        const metaModelFiles = manifestData.metaModelFiles;
-                        if (metaModelFiles) {
-                            loadJSONs(metaModelFiles, () => {
-                                loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                            }, error);
-                        } else if (params.metadataSrc) {
-                            this._dataSource.getMetaModel(params.metadataSrc, (metaModelData) => {
-                                metaModel.loadData(metaModelData, {
-                                    includeTypes: includeTypes,
-                                    excludeTypes: excludeTypes,
-                                    globalizeObjectIds: options.globalizeObjectIds
-                                });
-                                loadXKTs_excludeTheirMetaModels(xktFiles, finish, error);
-                            }, error);
-                        } else {
-                            loadXKTs_includeTheirMetaModels(xktFiles, finish, error);
-                        }
-                    }, error);
-                }
+                    };
+                    await loadManifestParts({
+                        files: parts ? parts.map(p => p.src) : files, parts, ifc, model: sceneModel, signal,
+                        metadata: loadMetadata(),
+                        request: file => request("getXKT", baseDir + file),
+                        parse: buffer => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx)
+                    });
+                    if (signal.aborted) return;
+                    if (sceneModel._loadingLOD) {
+                        sceneModel._loadingLOD = false;
+                        sceneModel.glRedraw();
+                    }
+                    finish();
+                    sceneModel.off(onDestroy);
+                };
+                loadManifest().catch(err => {
+                    if (signal.aborted) return;
+                    controller.abort();
+                    sceneModel.off(onDestroy);
+                    if (loadIntoMetaScene) this.viewer.metaScene.destroyMetaModel(modelId);
+                    try { error(err?.message || String(err)); } finally { sceneModel.destroy(); }
+                });
             }
         }
 
@@ -1251,6 +1212,7 @@ class XKTLoaderPlugin extends Plugin {
         const zipped = (xktVersion < 11) || ((xktVersion >= 12) && (firstUint >>> 31));
         const parser = parsers[xktVersion];
         if (!parser) {
+            if (options.manifest) throw new Error("Unsupported .XKT file version: " + xktVersion);
             this.error("Unsupported .XKT file version: " + xktVersion + " - this XKTLoaderPlugin supports versions " + Object.keys(parsers));
             return;
         }

@@ -29,7 +29,7 @@ class XKTDefaultDataSource {
      * @param {Function} error Fired on error while loading the manifest JSON asset.
      */
     getManifest(manifestSrc, ok, error) {
-        utils.loadJSON(this._cacheBusterURL(manifestSrc),
+        return utils.loadJSON(this._cacheBusterURL(manifestSrc),
             (json) => {
                 ok(json);
             },
@@ -46,7 +46,7 @@ class XKTDefaultDataSource {
      * @param {Function} error Fired on error while loading the metamodel JSON asset.
      */
     getMetaModel(metaModelSrc, ok, error) {
-        utils.loadJSON(this._cacheBusterURL(metaModelSrc),
+        return utils.loadJSON(this._cacheBusterURL(metaModelSrc),
             (json) => {
                 ok(json);
             },
@@ -100,6 +100,7 @@ class XKTDefaultDataSource {
                 }
             };
             request.send(null);
+            return request;
         }
     }
 }

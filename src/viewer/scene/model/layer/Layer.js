@@ -320,7 +320,8 @@ export const getRenderers = (function() {
                                                 projMatrix:       projMatrix,
                                                 viewMatrix:       math.compareVec3(rtcOrigin, vec3zero) ? viewMatrix : createRTCViewMat(viewMatrix, rtcOrigin, tempMat4),
                                                 viewNormalMatrix: viewParams.viewNormalMatrix,
-                                                eye:              viewParams.eye
+                                                eye:              viewParams.eye,
+                                                navigation: layer._navigationColor
                                             });
 
                                         if (incrementDrawState) {
@@ -586,7 +587,10 @@ export class Layer {
                                  ? saoRenderer["texture"][(this.layerTextureSet && (typeof(this.layerTextureSet.alphaCutoff) === "number")) ? "alphaCutoff+" : "alphaCutoff-"]
                                  : saoRenderer["vertex"]));
             const pass = renderOpaque ? RENDER_PASSES.COLOR_OPAQUE : RENDER_PASSES.COLOR_TRANSPARENT;
+            const scene = this.model.scene;
+            this._navigationColor = (this.model._loadingLOD || scene._fastNavigation) && !scene._measuring && !scene.viewer._snapshotBegun;
             this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            this._navigationColor = false;
         }
     }
 

@@ -151,6 +151,7 @@ class FastNavPlugin extends Plugin {
                     this._onStopped = this._onMoved();
                 }
 
+                viewer.scene._fastNavigation = true;
                 fastMode = true;
             }
         };
@@ -165,6 +166,8 @@ class FastNavPlugin extends Plugin {
             if (this._onStopped) {
                 this._onStopped();
             }
+            viewer.scene._fastNavigation = false;
+            viewer.scene.glRedraw();
             fastMode = false;
         };
 
@@ -443,6 +446,7 @@ class FastNavPlugin extends Plugin {
      * Destroys this plugin.
      */
     destroy() {
+        this.viewer.scene._fastNavigation = false;
         this.viewer.scene.camera.off(this._onCameraMatrix);
         this.viewer.scene.canvas.off(this._onCanvasBoundary);
         this.viewer.scene.input.off(this._onSceneMouseDown);

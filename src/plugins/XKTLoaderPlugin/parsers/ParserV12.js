@@ -195,6 +195,15 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
     const modelPartId = manifestCtx.getNextId();
 
     const metadata = inflatedData.metadata;
+    const rootData = metadata?.metaObjects?.[0]?.external;
+    const navigation = sceneModel._navigationLOD && rootData?.navigation;
+    if (navigation) delete rootData.navigation;
+    function navigationIndices(index, positions, full) {
+        const lod = navigation && navigation[index];
+        if (!Array.isArray(lod) || !positions || !full || !lod.length || lod.length >= full.length || lod.length % 3 ||
+            !lod.every(i => Number.isInteger(i) && i >= 0 && i < positions.length / 3)) return null;
+        return Uint32Array.from(lod);
+    }
     const textureData = inflatedData.textureData;
     const eachTextureDataPortion = inflatedData.eachTextureDataPortion;
     const eachTextureAttributes = inflatedData.eachTextureAttributes;
@@ -613,6 +622,7 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                             if (!geometryCreatedInTile[geometryId]) {
                                 let geometryCfg = {
                                     id: geometryId,
+                                    navigationIndices: navigationIndices(geometryIndex, geometryArrays.geometryPositions, geometryArrays.geometryIndices),
                                     primitive: geometryArrays.primitiveName,
                                     normalsCompressed: geometryArrays.geometryNormals,
                                     uv: geometryArrays.geometryUVs,
@@ -743,6 +753,7 @@ function load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx)
                             uv: geometryUVs && geometryUVs.length > 0 ? geometryUVs : null,
                             colorsCompressed: geometryColors,
                             indices: geometryIndices,
+                            navigationIndices: navigationIndices(geometryIndex, geometryPositions, geometryIndices),
                             edgeIndices: geometryEdgeIndices,
                             color: meshColor,
                             metallic: meshMetallic,
