@@ -1,3 +1,4 @@
+import {detailSize, minDetailSize} from "./detailCulling.js";
 import {createRTCViewMat, math} from "../../math/index.js";
 import {ENTITY_FLAGS} from "../ENTITY_FLAGS.js";
 import {createLightSetup, createProgramVariablesState, setupTexture} from '../../webgl/WebGLRenderer.js';
@@ -321,7 +322,8 @@ export const getRenderers = (function() {
                                                 viewMatrix:       math.compareVec3(rtcOrigin, vec3zero) ? viewMatrix : createRTCViewMat(viewMatrix, rtcOrigin, tempMat4),
                                                 viewNormalMatrix: viewParams.viewNormalMatrix,
                                                 eye:              viewParams.eye,
-                                                navigation: layer._navigationColor
+                                                navigation: layer._navigationColor,
+                                                minDetailSize: layer._minDetailSize
                                             });
 
                                         if (incrementDrawState) {
@@ -472,6 +474,16 @@ export class Layer {
         // The axis-aligned World-space boundary of this Layer's positions.
         this._aabb = math.collapseAABB3();
         this._aabbDirty = true;
+        this._maxDetailSize = 0; // Biggest object, see detailCulling.js
+        this._minDetailSize = 0; // Smallest object to draw in the current color pass
+    }
+
+    addDetailSize(aabb) {
+        const size = detailSize(aabb);
+        if (size > this._maxDetailSize) {
+            this._maxDetailSize = size;
+        }
+        return size;
     }
 
     finalize() {
@@ -589,7 +601,13 @@ export class Layer {
             const pass = renderOpaque ? RENDER_PASSES.COLOR_OPAQUE : RENDER_PASSES.COLOR_TRANSPARENT;
             const scene = this.model.scene;
             this._navigationColor = (this.model._loadingLOD || scene._fastNavigation) && !scene._measuring && !scene.viewer._snapshotBegun;
-            this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            this._minDetailSize = this._navigationColor && scene._fastNavigation && scene._minDetailPixels
+                ? minDetailSize(scene.camera, scene.canvas.canvas, scene._minDetailPixels, this.getAABB())
+                : 0;
+            // Nothing here would be more than a few pixels, so do not even bind the program
+            if (!(this._maxDetailSize > 0 && this._maxDetailSize < this._minDetailSize)) {
+                this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            }
             this._navigationColor = false;
         }
     }

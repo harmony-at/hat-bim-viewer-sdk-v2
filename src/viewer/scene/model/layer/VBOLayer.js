@@ -1,3 +1,4 @@
+import {detailSize, sortByDetailSize} from "./detailCulling.js";
 import {uniquifyPositions} from "../calculateUniquePositions.js";
 import {ENTITY_FLAGS} from "../ENTITY_FLAGS.js";
 import {getColSilhEdgePickFlags, getRenderers, Layer} from "./Layer.js";
@@ -98,13 +99,18 @@ export class VBOLayer extends Layer {
         const instancing = !! cfg.geometry;
 
         this._maxVerts = cfg.maxGeometryBatchSize;
+        this._maxIndices = cfg.maxIndexBatchSize ?? cfg.maxGeometryBatchSize * 3;
 
         const positionsDecodeMatrix = instancing ? cfg.geometry.positionsDecodeMatrix : cfg.positionsDecodeMatrix;
         this._positionsDecodeMatrix = positionsDecodeMatrix && math.mat4(positionsDecodeMatrix);
 
         this._cfgUvDecodeMatrix = cfg.uvDecodeMatrix && math.mat3(cfg.uvDecodeMatrix);
-        this._instancedGeometry = cfg.geometry;
+        this._instanced = instancing;
+        this._instancedGeometry = cfg.geometry; // Dropped once uploaded, see compilePortions()
         this._textureSet = cfg.textureSet;
+        // Per object, for the reduced index buffer drawn while moving
+        this._navigationSizes = [];
+        this._navigationCounts = [];
 
         this._modelAABB = (! instancing) && math.collapseAABB3(); // Model-space AABB
         this._portions = [ ];
@@ -185,7 +191,7 @@ export class VBOLayer extends Layer {
      * @returns {Boolean} True if OK to create another portion.
      */
     canCreatePortion(lenPositions, lenIndices) {
-        return this._instancedGeometry || (((this._buffer.positions.length() + lenPositions) <= (this._maxVerts * 3)) && ((this._buffer.indices.length() + lenIndices) <= (this._maxVerts * 3)));
+        return this._instanced || (((this._buffer.positions.length() + lenPositions) <= (this._maxVerts * 3)) && ((this._buffer.indices.length() + lenIndices) <= this._maxIndices));
     }
 
     /**
@@ -221,6 +227,7 @@ export class VBOLayer extends Layer {
         const instancedGeometry = this._instancedGeometry;
         const model             = this.model;
         const portionId         = this._portions.length;
+        this.addDetailSize(cfg.aabb);
         const primitive         = this.primitive;
         const useCompressed     = !! this._positionsDecodeMatrix;
         const scene = model.scene;
@@ -289,7 +296,12 @@ export class VBOLayer extends Layer {
             const indices = cfg.indices;
             if (indices) {
                 buffer.indices.append(indices, 1, 1.0, vertsBaseIndex);
-                if (buffer.navigationIndices) buffer.navigationIndices.append(cfg.navigationIndices || indices, 1, 1, vertsBaseIndex);
+                if (buffer.navigationIndices) {
+                    const navigationIndices = cfg.navigationIndices || indices;
+                    buffer.navigationIndices.append(navigationIndices, 1, 1, vertsBaseIndex);
+                    this._navigationSizes.push(detailSize(cfg.aabb));
+                    this._navigationCounts.push(navigationIndices.length);
+                }
             }
 
             const normalsCompressed = cfg.normalsCompressed;
@@ -475,18 +487,24 @@ export class VBOLayer extends Layer {
         }
         // WebGL2 reserves 0xffff for primitive restart.
         const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
+        // A batch that stays within 16-bit range needs half the index memory
+        const BatchIndexArray = ! instancing && buffer.positions.length() / 3 <= 65535 ? Uint16Array : Uint32Array;
         const edgeIndicesBuf = maybeCreateIndicesBuffer(instancing
                                                         ? new IndexArray(geometry.edgeIndices)
-                                                        : buffer.edgeIndices.compileBuffer(Uint32Array));
+                                                        : buffer.edgeIndices.compileBuffer(BatchIndexArray));
 
         const indices = (instancing
                          ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
-                         : buffer.indices.compileBuffer(Uint32Array));
+                         : buffer.indices.compileBuffer(BatchIndexArray));
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
+        const detail = ! instancing && buffer.navigationIndices && buffer.navigationIndices.length() < indices.length
+            ? sortByDetailSize(buffer.navigationIndices.compileBuffer(BatchIndexArray), this._navigationSizes, this._navigationCounts)
+            : null;
+        const countAbove = detail && detail.countAbove;
+        this._navigationSizes = this._navigationCounts = null;
         const navigationBuf = instancing
             ? geometry.navigationIndices && maybeCreateIndicesBuffer(new IndexArray(geometry.navigationIndices))
-            : buffer.navigationIndices && buffer.navigationIndices.length() < indices.length &&
-              maybeCreateIndicesBuffer(buffer.navigationIndices.compileBuffer(Uint32Array));
+            : detail && maybeCreateIndicesBuffer(detail.indices);
 
         const positions = (instancing
                            ? geometry.positionsCompressed
@@ -545,6 +563,9 @@ export class VBOLayer extends Layer {
         // A Chrome test with Lyon[1-9].xkt models loaded simultaneously showed a decrease of 538MB to 143MB.
         Object.values(this._buffer).forEach(a => a._clearToOptimizeGC ? a._clearToOptimizeGC() : a.forEach(a => a._clearToOptimizeGC()));
         this._buffer = null;
+        // The GPU has its own copy now. Keeping this one costs hundreds of MB on large federations, so nothing
+        // below may capture instancedGeometry in a closure either.
+        this._instancedGeometry = null;
 
         scratchMemory.acquire();
         cleanups.push(() => scratchMemory.release());
@@ -572,7 +593,7 @@ export class VBOLayer extends Layer {
             const firstFlag = portion.portionBase;
             const lenFlags  = portion.portionSize;
 
-            if (deferred && (! instancedGeometry)) {
+            if (deferred && (! instancing)) {
                 // Avoid zillions of individual WebGL bufferSubData calls - buffer them to apply in one shot
                 if (!deferredFlagValues) {
                     deferredFlagValues = new Float32Array(attributesCnt);
@@ -836,6 +857,7 @@ export class VBOLayer extends Layer {
                                     (programVariables) => makeVBORenderingAttributes(programVariables, instancing && { hasModelNormalMat: !!modelNormalMatrixColBufs }, scene.entityOffsetsEnabled)),
             drawCalls: (function() {
                 const drawCallCache = { };
+                let drawMinDetailSize = 0;
                 const makeDrawer = (subGeometry) => (attributesHash, layerTypeInputs, viewState) => {
                     let offset = 0;
                     const mat4Size = 4 * 4;
@@ -857,6 +879,7 @@ export class VBOLayer extends Layer {
                     const inputsCache = drawCallCache[attributesHash];
                     // Separate VAOs: never change the element buffer used for exact picking or snapshots.
                     const reduced = navigationBuf && viewState.navigation && !subGeometry;
+                    drawMinDetailSize = viewState.minDetailSize;
                     const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : reduced ? 3 : 2;
                     if (! inputsCache[cacheKey]) {
                         const vao = gl.createVertexArray();
@@ -894,7 +917,8 @@ export class VBOLayer extends Layer {
                                     if (instancing) {
                                         gl.drawElementsInstanced(mode, count, type, 0, portions.length);
                                     } else {
-                                        gl.drawElements(mode, count, type, 0);
+                                        const partial = drawMinDetailSize && countAbove && indicesBuf === navigationBuf;
+                                        gl.drawElements(mode, partial ? countAbove(drawMinDetailSize) : count, type, 0);
                                     }
                                 };
                             };

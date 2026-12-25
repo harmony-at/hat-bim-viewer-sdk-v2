@@ -261,9 +261,87 @@ class MetaModel {
             throw "MetaScene already finalized - can't re-finalize";
         }
 
-        // Re-link MetaScene's entire MetaObject parent/child hierarchy
+        const metaScene = this.metaScene;
+
+        // Relinking the whole MetaScene after every model is quadratic when loading many models.
+        // That is only needed after a MetaModel was destroyed, so otherwise link just this model.
+        if (metaScene._relinkAll) {
+            this._relinkScene();
+            metaScene._relinkAll = false;
+        } else {
+            this._linkObjects();
+        }
+
+        // Decompress properties
+
+        if (this.propertySets) {
+            for (let i = 0, len = this.propertySets.length; i < len; i++) {
+                const propertySet = this.propertySets[i];
+                this._decompressProperties(this._propertyLookup, propertySet.properties);
+            }
+        }
+
+
+        this._propertyLookup = [];
+
+        this.finalized = true;
+
+        this.metaScene.fire("metaModelCreated", this.id);
+    }
+
+    // Links this model's MetaObjects, plus any earlier ones still waiting for a parent or PropertySet.
+    _linkObjects() {
 
         const metaScene = this.metaScene;
+        const unresolved = metaScene._unresolved;
+
+        const link = (metaObject) => {
+            let resolved = true;
+            if (metaObject.propertySetIds) {
+                const propertySets = [];
+                for (let i = 0, len = metaObject.propertySetIds.length; i < len; i++) {
+                    const propertySet = metaScene.propertySets[metaObject.propertySetIds[i]];
+                    propertySets.push(propertySet);
+                    resolved = resolved && !!propertySet;
+                }
+                metaObject.propertySets = propertySets;
+            }
+            if (metaObject.parentId) {
+                const parentMetaObject = metaScene.metaObjects[metaObject.parentId];
+                if (!parentMetaObject) {
+                    resolved = false;
+                } else if (metaObject.parent !== parentMetaObject) {
+                    metaObject.parent = parentMetaObject;
+                    (parentMetaObject.children || (parentMetaObject.children = [])).push(metaObject);
+                }
+            }
+            if (resolved) {
+                unresolved.delete(metaObject);
+            } else {
+                unresolved.add(metaObject);
+            }
+        };
+
+        unresolved.forEach(link);
+
+        for (let objectId in this.metaObjects) {
+            const metaObject = this.metaObjects[objectId];
+            link(metaObject);
+            // The same object can be listed more than once, for example by several metadata files
+            if (metaObject.metaModels.indexOf(this) !== metaObject.metaModels.lastIndexOf(this)) {
+                metaObject.metaModels = [...new Set(metaObject.metaModels)];
+            }
+            const type = metaObject.type;
+            (metaScene.metaObjectsByType[type] || (metaScene.metaObjectsByType[type] = {}))[objectId] = metaObject;
+        }
+    }
+
+    // Re-links the MetaScene's entire MetaObject parent/child hierarchy
+    _relinkScene() {
+
+        const metaScene = this.metaScene;
+
+        metaScene._unresolved.clear();
 
         for (let objectId in metaScene.metaObjects) {
             const metaObject = metaScene.metaObjects[objectId];
@@ -281,6 +359,9 @@ class MetaModel {
                     const propertySetId = metaObject.propertySetIds[i];
                     const propertySet = metaScene.propertySets[propertySetId];
                     metaObject.propertySets.push(propertySet);
+                    if (!propertySet) {
+                        metaScene._unresolved.add(metaObject);
+                    }
                 }
             }
         }
@@ -292,6 +373,8 @@ class MetaModel {
                 if (parentMetaObject) {
                     metaObject.parent = parentMetaObject;
                     (parentMetaObject.children || (parentMetaObject.children = [])).push(metaObject);
+                } else {
+                    metaScene._unresolved.add(metaObject);
                 }
             }
         }
@@ -319,22 +402,6 @@ class MetaModel {
             const type = metaObject.type;
             (metaScene.metaObjectsByType[type] || (metaScene.metaObjectsByType[type] = {}))[objectId] = metaObject;
         }
-
-        // Decompress properties
-
-        if (this.propertySets) {
-            for (let i = 0, len = this.propertySets.length; i < len; i++) {
-                const propertySet = this.propertySets[i];
-                this._decompressProperties(this._propertyLookup, propertySet.properties);
-            }
-        }
-
-
-        this._propertyLookup = [];
-
-        this.finalized = true;
-
-        this.metaScene.fire("metaModelCreated", this.id);
     }
 
     /**

@@ -74,6 +74,12 @@ export declare class TreeViewPlugin extends Plugin {
   }): void;
 
   /**
+   * Adds several models to this tree view, rebuilding the tree only once.
+   * Models that are no longer in the {@link Scene} are skipped.
+   */
+  addModels(models: { modelId: string; rootName?: string }[]): void;
+
+  /**
    * Removes a model from this tree view.
    *
    * Does nothing if model not currently in tree view.

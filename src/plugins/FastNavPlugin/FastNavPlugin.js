@@ -108,6 +108,8 @@ class FastNavPlugin extends Plugin {
      * @param {Number} [cfg.scaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we interact with the Viewer.
      * @param {Boolean} [cfg.delayBeforeRestore=true] Whether to temporarily have a delay before restoring normal rendering after we stop interacting with the Viewer.
      * @param {Number} [cfg.delayBeforeRestoreSeconds=0.5] Delay in seconds before restoring normal rendering after we stop interacting with the Viewer.
+     * @param {Number} [cfg.minDetailPixels=0] While moving, leave out objects smaller than this many pixels, for large LOD
+     * models only. 0 draws everything.
      * @param {Function} [cfg.onMoved] Optional callback function fired during moving mode, should return the callback function that will be fired when the interaction stops.
      */
     constructor(viewer, cfg = {}) {
@@ -122,6 +124,7 @@ class FastNavPlugin extends Plugin {
         this._scaleCanvasResolution = cfg.scaleCanvasResolution ?? false;
         this._defaultScaleCanvasResolutionFactor = cfg.defaultScaleCanvasResolutionFactor;
         this._scaleCanvasResolutionFactor = cfg.scaleCanvasResolutionFactor || 0.6;
+        this._minDetailPixels = cfg.minDetailPixels || 0;
         this._delayBeforeRestore = (cfg.delayBeforeRestore !== false);
         this._delayBeforeRestoreSeconds = cfg.delayBeforeRestoreSeconds || 0.5;
         this._onMoved = cfg.onMoved;
@@ -129,9 +132,11 @@ class FastNavPlugin extends Plugin {
 
         let timer = this._delayBeforeRestoreSeconds * 1000;
         let fastMode = false;
+        let movedSinceTick = false;
 
         const switchToLowQuality = () => {
             timer = (this._delayBeforeRestoreSeconds * 1000);
+            movedSinceTick = true;
             if (!fastMode) {
                 viewer.scene._renderer.setColorTextureEnabled(!this._hideColorTexture);
                 viewer.scene._renderer.setPBREnabled(!this._hidePBR);
@@ -151,6 +156,8 @@ class FastNavPlugin extends Plugin {
                     this._onStopped = this._onMoved();
                 }
 
+                // Only large LOD models are slow enough to be worth leaving details out of
+                viewer.scene._minDetailPixels = Object.values(viewer.scene.models).some(m => m._navigationLOD) ? this._minDetailPixels : 0;
                 viewer.scene._fastNavigation = true;
                 fastMode = true;
             }
@@ -167,6 +174,7 @@ class FastNavPlugin extends Plugin {
                 this._onStopped();
             }
             viewer.scene._fastNavigation = false;
+            viewer.scene._minDetailPixels = 0;
             viewer.scene.glRedraw();
             fastMode = false;
         };
@@ -177,11 +185,31 @@ class FastNavPlugin extends Plugin {
             if (!fastMode) {
                 return;
             }
-            timer -= tickEvent.deltaTime;
+            // deltaTime includes the time spent rendering. On a heavy model a single frame can outlast the whole delay,
+            // which would restore full quality in the middle of an interaction and resize the canvas on every frame.
+            // So only time without camera movement counts, and no tick counts for more than a tenth of a second.
+            if (!movedSinceTick) {
+                timer -= Math.min(tickEvent.deltaTime, 100);
+            }
+            movedSinceTick = false;
             if ((!this._delayBeforeRestore) || timer <= 0) {
                 switchToHighQuality();
             }
         });
+    }
+
+    /**
+     * Sets the size in pixels below which objects are left out while moving, 0 to draw everything.
+     * Applies from the next movement on.
+     *
+     * @param {Number} minDetailPixels
+     */
+    set minDetailPixels(minDetailPixels) {
+        this._minDetailPixels = minDetailPixels || 0;
+    }
+
+    get minDetailPixels() {
+        return this._minDetailPixels;
     }
 
     /**

@@ -313,6 +313,7 @@ export class DTXLayer extends Layer {
      * @returns {number} Portion ID
      */
     createPortion(mesh, portionCfg) {
+        this.addDetailSize(portionCfg.aabb);
         const buffer = this._buffer;
         //   const portionAABB = portionCfg.worldAABB;
         const subPortionIds = portionCfg.buckets.map((bucket, bucketIndex) => {
@@ -815,8 +816,10 @@ const makeDTXRenderingAttributes = function(programVariables, isTriangle) {
 
     return {
         clippableTest: (function() {
-            const vClippable = programVariables.createVarying("uint", "vClippable", () => "flags2.r", "flat");
-            return () => `${vClippable} > 0u`;
+            // A float, because an integer varying has to be "flat". Chrome on macOS (ANGLE Metal) emulates "flat" by
+            // rewriting the indices of every draw call, which held some 9 GB of GPU memory on a large project.
+            const vClippable = programVariables.createVarying("float", "vClippable", () => "float(flags2.r)");
+            return () => `${vClippable} > 0.5`;
         })(),
 
         geometryParameters: {

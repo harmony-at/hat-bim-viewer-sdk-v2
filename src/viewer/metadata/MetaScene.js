@@ -65,6 +65,12 @@ class MetaScene {
          */
         this.rootMetaObjects = {};
 
+        // Set when a MetaModel is destroyed, so the next MetaModel#finalize relinks everything
+        this._relinkAll = false;
+
+        // MetaObjects whose parent or PropertySet has not been loaded yet
+        this._unresolved = new Set();
+
         /**
          * Subscriptions to events sent with {@link fire}.
          * @private
@@ -160,6 +166,8 @@ class MetaScene {
         this.metaObjects = {};
         this.metaObjectsByType = {};
         this.rootMetaObjects = {};
+        this._relinkAll = false;
+        this._unresolved = new Set();
         this._eventSubs = {};
     }
 
@@ -176,6 +184,8 @@ class MetaScene {
         if (!metaModel) {
             return;
         }
+
+        this._relinkAll = true;
 
         // Remove global PropertySets
 

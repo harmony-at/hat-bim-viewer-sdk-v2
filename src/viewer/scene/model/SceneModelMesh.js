@@ -79,8 +79,6 @@ export class SceneModelMesh {
         this.obb = null;
 
         this._aabbLocal = null;
-        this._aabbWorld = math.AABB3();
-        this._aabbWorldDirty = false;
 
         /**
          * @private
@@ -93,7 +91,7 @@ export class SceneModelMesh {
         this.portionId = portionId;
 
         this._color = new Uint8Array([color[0], color[1], color[2], opacity]); // [0..255]
-        this._colorize = new Uint8Array([color[0], color[1], color[2], opacity]); // [0..255]
+        this._colorize = this._color; // Shared until the two diverge, see _ownColorize()
         this._colorizing = false;
         this._transparent = (opacity < 255);
 
@@ -124,7 +122,6 @@ export class SceneModelMesh {
     }
 
     _sceneModelDirty() {
-        this._aabbWorldDirty = true;
         this.layer.aabbChanged();
     }
 
@@ -163,7 +160,15 @@ export class SceneModelMesh {
         this.layer.setVisible(this.portionId, entityFlags, this._transparent);
     }
 
+    // Most meshes are never recolored, so they do not carry a second color array until they are.
+    _ownColorize() {
+        if (this._colorize === this._color) {
+            this._colorize = new Uint8Array(this._color);
+        }
+    }
+
     _setColor(color) {
+        this._ownColorize();
         this._color[0] = color[0];
         this._color[1] = color[1];
         this._color[2] = color[2];
@@ -175,6 +180,7 @@ export class SceneModelMesh {
     _setColorize(colorize) {
         const setOpacity = false;
         if (colorize) {
+            this._ownColorize();
             this._colorize[0] = colorize[0];
             this._colorize[1] = colorize[1];
             this._colorize[2] = colorize[2];
@@ -377,37 +383,38 @@ export class SceneModelMesh {
     /**
      * @private
      */
-    set aabb(aabb) { // Called by SceneModel
-        this._aabbLocal = aabb;
-        if (this.origin) {
-            this._aabbLocal = aabb.slice(0);
-            const origin = this.origin;
-            this._aabbLocal[0] += origin[0];
-            this._aabbLocal[1] += origin[1];
-            this._aabbLocal[2] += origin[2];
-            this._aabbLocal[3] += origin[0];
-            this._aabbLocal[4] += origin[1];
-            this._aabbLocal[5] += origin[2];
-        }
+    set aabb(aabb) { // Called by SceneModel. Relative to this.origin.
+        // A plain array takes about half the memory of a typed one, and there is one per mesh
+        this._aabbLocal = [aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5]];
     }
 
     /**
+     * World-space AABB, computed on each call. SceneModelEntity and Layer cache the boxes they build from it,
+     * so a copy per mesh would only take memory.
+     *
      * @private
      */
     get aabb() { // called by SceneModelEntity
-        if (this._aabbWorldDirty) {
-            math.AABB3ToOBB3(this._aabbLocal, tempOBB3);
-            if (this.transform) {
-                math.transformOBB3(this.transform.worldMatrix, tempOBB3, tempOBB3b);
-                math.transformOBB3(this.model.worldMatrix, tempOBB3b, tempOBB3c);
-                math.OBB3ToAABB3(tempOBB3c, this._aabbWorld);
-            } else {
-                math.transformOBB3(this.model.worldMatrix, tempOBB3, tempOBB3b);
-                math.OBB3ToAABB3(tempOBB3b, this._aabbWorld);
-            }
-            this._aabbWorldDirty = false;
+        const aabb = math.AABB3(this._aabbLocal);
+        const origin = this.origin;
+        if (origin) {
+            aabb[0] += origin[0];
+            aabb[1] += origin[1];
+            aabb[2] += origin[2];
+            aabb[3] += origin[0];
+            aabb[4] += origin[1];
+            aabb[5] += origin[2];
         }
-        return this._aabbWorld;
+        math.AABB3ToOBB3(aabb, tempOBB3);
+        if (this.transform) {
+            math.transformOBB3(this.transform.worldMatrix, tempOBB3, tempOBB3b);
+            math.transformOBB3(this.model.worldMatrix, tempOBB3b, tempOBB3c);
+            math.OBB3ToAABB3(tempOBB3c, aabb);
+        } else {
+            math.transformOBB3(this.model.worldMatrix, tempOBB3, tempOBB3b);
+            math.OBB3ToAABB3(tempOBB3b, aabb);
+        }
+        return aabb;
     }
 
     /**

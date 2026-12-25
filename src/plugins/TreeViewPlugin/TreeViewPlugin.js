@@ -632,8 +632,34 @@ export class TreeViewPlugin extends Plugin {
      * name. This option allows to override that name when it is not suitable as a display name.
      */
     addModel(modelId, options = {}) {
+        if (this._registerModel(modelId, options)) {
+            this._createNodes();
+        }
+    }
+
+    /**
+     * Adds several models to this tree view, rebuilding the tree only once.
+     *
+     * {@link TreeViewPlugin#addModel} rebuilds the whole tree on every call, so adding N models one at a time
+     * costs O(N) rebuilds of a growing tree. Models that are no longer in the {@link Scene} are skipped.
+     *
+     * @param {Array<{modelId: String, rootName: (String|undefined)}>} models Models to add.
+     */
+    addModels(models) {
+        let added = false;
+        for (const {modelId, rootName} of models) {
+            if (this.viewer.scene.models[modelId] && this._registerModel(modelId, {rootName})) {
+                added = true;
+            }
+        }
+        if (added) {
+            this._createNodes();
+        }
+    }
+
+    _registerModel(modelId, options) {
         if (!this._containerElement) {
-            return;
+            return false;
         }
         const model = this.viewer.scene.models[modelId];
         if (!model) {
@@ -642,11 +668,11 @@ export class TreeViewPlugin extends Plugin {
         const metaModel = this.viewer.metaScene.metaModels[modelId];
         if (!metaModel) {
             this.error("MetaModel not found: " + modelId);
-            return;
+            return false;
         }
         if (this._metaModels[modelId]) {
             this.warn("Model already added: " + modelId);
-            return;
+            return false;
         }
         this._metaModels[modelId] = metaModel;
 
@@ -657,7 +683,7 @@ export class TreeViewPlugin extends Plugin {
         model.on("destroyed", () => {
             this.removeModel(model.id);
         });
-        this._createNodes();
+        return true;
     }
 
     /**

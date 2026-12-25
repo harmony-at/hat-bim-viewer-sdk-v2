@@ -4,6 +4,7 @@ import { MetaModel } from "../../viewer/metadata/MetaModel.js";
 import { Plugin } from "../../viewer/Plugin.js";
 import { Frustum, setFrustum, frustumIntersectsAABB3 } from "../../viewer/scene/math/Frustum.js";
 import { loadManifestParts } from "./loadManifestParts.js";
+import { inflateXKT } from "./inflateWorkerPool.js";
 import { XKTDefaultDataSource } from "./XKTDefaultDataSource.js";
 import { IFCObjectDefaults } from "../../viewer/metadata/IFCObjectDefaults.js";
 
@@ -1170,7 +1171,8 @@ class XKTLoaderPlugin extends Plugin {
                         files: parts ? parts.map(p => p.src) : files, parts, ifc, model: sceneModel, signal,
                         metadata: loadMetadata(),
                         request: file => request("getXKT", baseDir + file),
-                        parse: buffer => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx)
+                        decode: inflateXKT,
+                        parse: (buffer, inflated) => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx, inflated)
                     });
                     if (signal.aborted) return;
                     if (sceneModel._loadingLOD) {
@@ -1201,7 +1203,7 @@ class XKTLoaderPlugin extends Plugin {
         }, error);
     }
 
-    async _parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx) {
+    async _parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx, inflated) {
         if (sceneModel.destroyed) {
             return;
         }
@@ -1220,6 +1222,11 @@ class XKTLoaderPlugin extends Plugin {
 
         if (!zipped) {
             parser.parseArrayBuffer(this.viewer, options, arrayBuffer, sceneModel, metaModel, manifestCtx);
+            return;
+        }
+
+        if (inflated && parser.parseInflated) {
+            parser.parseInflated(this.viewer, options, inflated, sceneModel, metaModel, manifestCtx);
             return;
         }
 

@@ -40,3 +40,13 @@ test('failed part stops parsing and non-IFC stays sequential', async () => {
         request: async file => { seen.push(file); throw new Error('bad part'); }}), /bad part/);
     assert.deepEqual(seen, ['a']);
 });
+
+test('decode each part as it arrives and hand the result to parse in order', async () => {
+    const decodedFiles = [], parsed = [];
+    await loadManifestParts({files, ifc: true, signal: new AbortController().signal, metadata: Promise.resolve(),
+        request: async file => ({file, byteLength: 1}),
+        decode: async buffer => { decodedFiles.push(buffer.file); return buffer.file === 'c' ? null : buffer.file.toUpperCase(); },
+        parse: (buffer, decoded) => parsed.push([buffer.file, decoded]), model: {preFinalize() {}}});
+    assert.deepEqual(decodedFiles, files);
+    assert.deepEqual(parsed, [['a', 'A'], ['b', 'B'], ['c', null], ['d', 'D'], ['e', 'E']]);
+});

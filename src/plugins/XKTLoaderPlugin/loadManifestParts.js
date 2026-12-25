@@ -1,5 +1,5 @@
 // Keep downloads bounded and ordered, even when the first response is the slowest.
-export async function loadManifestParts({files, parts, ifc, request, metadata, parse, model, signal}) {
+export async function loadManifestParts({files, parts, ifc, request, metadata, decode, parse, model, signal}) {
     const pending = [];
     const limit = ifc ? 4 : 1;
     const budget = 16 * 1024 * 1024;
@@ -14,10 +14,12 @@ export async function loadManifestParts({files, parts, ifc, request, metadata, p
             reserved += size;
             // A later request can fail before its turn. Observe it immediately.
             const entry = {size, ready: false};
-            entry.response = request(files[index]).then(buffer => {
+            entry.response = request(files[index]).then(async buffer => {
+                // Decoding runs ahead of parsing, alongside the other prefetched parts.
+                const decoded = decode && !signal.aborted ? await decode(buffer) : null;
                 entry.ready = true;
-                return {buffer};
-            }, error => ({error}));
+                return {buffer, decoded};
+            }).catch(error => ({error}));
             pending.push(entry);
         }
     }
@@ -34,7 +36,7 @@ export async function loadManifestParts({files, parts, ifc, request, metadata, p
         if ('error' in result) throw result.error;
         reserved -= size;
         if (ifc) fill();
-        await parse(result.buffer);
+        await parse(result.buffer, result.decoded);
         if (signal.aborted) return;
         bytes += result.buffer.byteLength;
         count++;

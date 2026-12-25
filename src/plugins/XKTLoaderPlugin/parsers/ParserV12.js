@@ -130,42 +130,52 @@ function extract(elements) {
     };
 }
 
-function inflate(deflatedData) {
+const pakoInflaters = {
+    buffer: array => (array.length === 0) ? [] : pako.inflate(array).buffer,
+    string: array => pako.inflate(array, {to: 'string'})
+};
 
-    function inflate(array, options) {
-        return (array.length === 0) ? [] : pako.inflate(array, options).buffer;
-    }
+// Used when the elements were already inflated off the main thread
+const preInflated = (() => {
+    const decoder = new TextDecoder();
+    return {
+        buffer: buffer => buffer,
+        string: buffer => decoder.decode(buffer)
+    };
+})();
+
+function inflate(deflatedData, {buffer: toBuffer, string: toString}) {
 
     return {
-        metadata: JSON.parse(pako.inflate(deflatedData.metadata, {to: 'string'})),
-        textureData: new Uint8Array(inflate(deflatedData.textureData)),  // <<----------------------------- ??? ZIPPing to blame?
-        eachTextureDataPortion: new Uint32Array(inflate(deflatedData.eachTextureDataPortion)),
-        eachTextureAttributes: new Uint16Array(inflate(deflatedData.eachTextureAttributes)),
-        positions: new Uint16Array(inflate(deflatedData.positions)),
-        normals: new Int8Array(inflate(deflatedData.normals)),
-        colors: new Uint8Array(inflate(deflatedData.colors)),
-        uvs: new Float32Array(inflate(deflatedData.uvs)),
-        indices: new Uint32Array(inflate(deflatedData.indices)),
-        edgeIndices: new Uint32Array(inflate(deflatedData.edgeIndices)),
-        eachTextureSetTextures: new Int32Array(inflate(deflatedData.eachTextureSetTextures)),
-        matrices: new Float32Array(inflate(deflatedData.matrices)),
-        reusedGeometriesDecodeMatrix: new Float32Array(inflate(deflatedData.reusedGeometriesDecodeMatrix)),
-        eachGeometryPrimitiveType: new Uint8Array(inflate(deflatedData.eachGeometryPrimitiveType)),
-        eachGeometryAxisLabel: JSON.parse(pako.inflate(deflatedData.eachGeometryAxisLabel, {to: 'string'})),
-        eachGeometryPositionsPortion: new Uint32Array(inflate(deflatedData.eachGeometryPositionsPortion)),
-        eachGeometryNormalsPortion: new Uint32Array(inflate(deflatedData.eachGeometryNormalsPortion)),
-        eachGeometryColorsPortion: new Uint32Array(inflate(deflatedData.eachGeometryColorsPortion)),
-        eachGeometryUVsPortion: new Uint32Array(inflate(deflatedData.eachGeometryUVsPortion)),
-        eachGeometryIndicesPortion: new Uint32Array(inflate(deflatedData.eachGeometryIndicesPortion)),
-        eachGeometryEdgeIndicesPortion: new Uint32Array(inflate(deflatedData.eachGeometryEdgeIndicesPortion)),
-        eachMeshGeometriesPortion: new Uint32Array(inflate(deflatedData.eachMeshGeometriesPortion)),
-        eachMeshMatricesPortion: new Uint32Array(inflate(deflatedData.eachMeshMatricesPortion)),
-        eachMeshTextureSet: new Int32Array(inflate(deflatedData.eachMeshTextureSet)), // Can be -1
-        eachMeshMaterialAttributes: new Uint8Array(inflate(deflatedData.eachMeshMaterialAttributes)),
-        eachEntityId: JSON.parse(pako.inflate(deflatedData.eachEntityId, {to: 'string'})),
-        eachEntityMeshesPortion: new Uint32Array(inflate(deflatedData.eachEntityMeshesPortion)),
-        eachTileAABB: new Float64Array(inflate(deflatedData.eachTileAABB)),
-        eachTileEntitiesPortion: new Uint32Array(inflate(deflatedData.eachTileEntitiesPortion)),
+        metadata: JSON.parse(toString(deflatedData.metadata)),
+        textureData: new Uint8Array(toBuffer(deflatedData.textureData)),  // <<----------------------------- ??? ZIPPing to blame?
+        eachTextureDataPortion: new Uint32Array(toBuffer(deflatedData.eachTextureDataPortion)),
+        eachTextureAttributes: new Uint16Array(toBuffer(deflatedData.eachTextureAttributes)),
+        positions: new Uint16Array(toBuffer(deflatedData.positions)),
+        normals: new Int8Array(toBuffer(deflatedData.normals)),
+        colors: new Uint8Array(toBuffer(deflatedData.colors)),
+        uvs: new Float32Array(toBuffer(deflatedData.uvs)),
+        indices: new Uint32Array(toBuffer(deflatedData.indices)),
+        edgeIndices: new Uint32Array(toBuffer(deflatedData.edgeIndices)),
+        eachTextureSetTextures: new Int32Array(toBuffer(deflatedData.eachTextureSetTextures)),
+        matrices: new Float32Array(toBuffer(deflatedData.matrices)),
+        reusedGeometriesDecodeMatrix: new Float32Array(toBuffer(deflatedData.reusedGeometriesDecodeMatrix)),
+        eachGeometryPrimitiveType: new Uint8Array(toBuffer(deflatedData.eachGeometryPrimitiveType)),
+        eachGeometryAxisLabel: JSON.parse(toString(deflatedData.eachGeometryAxisLabel)),
+        eachGeometryPositionsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryPositionsPortion)),
+        eachGeometryNormalsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryNormalsPortion)),
+        eachGeometryColorsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryColorsPortion)),
+        eachGeometryUVsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryUVsPortion)),
+        eachGeometryIndicesPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryIndicesPortion)),
+        eachGeometryEdgeIndicesPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryEdgeIndicesPortion)),
+        eachMeshGeometriesPortion: new Uint32Array(toBuffer(deflatedData.eachMeshGeometriesPortion)),
+        eachMeshMatricesPortion: new Uint32Array(toBuffer(deflatedData.eachMeshMatricesPortion)),
+        eachMeshTextureSet: new Int32Array(toBuffer(deflatedData.eachMeshTextureSet)), // Can be -1
+        eachMeshMaterialAttributes: new Uint8Array(toBuffer(deflatedData.eachMeshMaterialAttributes)),
+        eachEntityId: JSON.parse(toString(deflatedData.eachEntityId)),
+        eachEntityMeshesPortion: new Uint32Array(toBuffer(deflatedData.eachEntityMeshesPortion)),
+        eachTileAABB: new Float64Array(toBuffer(deflatedData.eachTileAABB)),
+        eachTileEntitiesPortion: new Uint32Array(toBuffer(deflatedData.eachTileEntitiesPortion)),
     };
 }
 
@@ -824,7 +834,11 @@ const ParserV12 = {
     },
     parse: function (viewer, options, elements, sceneModel, metaModel, manifestCtx) {
         const deflatedData = extract(elements);
-        const inflatedData = inflate(deflatedData);
+        const inflatedData = inflate(deflatedData, pakoInflaters);
+        load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx);
+    },
+    parseInflated: function (viewer, options, buffers, sceneModel, metaModel, manifestCtx) {
+        const inflatedData = inflate(extract(buffers), preInflated);
         load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx);
     }
 };

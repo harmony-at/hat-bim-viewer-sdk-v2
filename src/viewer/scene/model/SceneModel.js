@@ -2893,7 +2893,7 @@ export class SceneModel extends Component {
         const mesh = new SceneModelMesh(this, cfg.id, cfg.color, cfg.opacity, cfg.transform, cfg.textureSet);
         const pickId = this.scene._renderer.getPickID(mesh);
         mesh.pickId = pickId;
-        mesh.origin = math.vec3(cfg.origin);
+        mesh.origin = this._sharedMeshOrigin(cfg.origin);
         mesh.layer = (cfg.type === DTX) ? this._getDTXLayer(cfg) : this._getVBOLayer(cfg.type === VBO_INSTANCED, cfg);
         mesh.aabb = cfg.aabb;
         cfg.pickColor = new Uint8Array([pickId & 0xFF, pickId >> 8 & 0xFF, pickId >> 16 & 0xFF, pickId >> 24 & 0xFF]); // Quantized pick color
@@ -2905,6 +2905,15 @@ export class SceneModel extends Component {
         this._unusedMeshes[cfg.id] = mesh;
         this._meshList.push(mesh);
         return mesh;
+    }
+
+    // Consecutive meshes of one part have the same origin and share one array, which is never written to.
+    _sharedMeshOrigin(origin) {
+        const last = this._lastMeshOrigin;
+        if (last && origin && last[0] === origin[0] && last[1] === origin[1] && last[2] === origin[2]) {
+            return last;
+        }
+        return this._lastMeshOrigin = math.vec3(origin);
     }
 
     _getNumPrimitives(cfg) {
@@ -3019,7 +3028,10 @@ export class SceneModel extends Component {
                 ...(instancing ? {
                     geometry: geometry,
                 } : {
-                    maxGeometryBatchSize: this._maxGeometryBatchSize,
+                    // Large LOD models batch their single-use geometry here. Keeping each batch within 16-bit
+                    // index range halves what is by far their largest GPU allocation.
+                    maxGeometryBatchSize: this._navigationLOD ? Math.min(this._maxGeometryBatchSize, 65535) : this._maxGeometryBatchSize,
+                    maxIndexBatchSize: this._maxGeometryBatchSize * 3,
                     positionsDecodeMatrix: cfg.positionsDecodeMatrix,  // Can be undefined
                     uvDecodeMatrix: cfg.uvDecodeMatrix, // Can be undefined
                 })

@@ -72,7 +72,7 @@ export class SceneModelEntity {
         this._aabb = math.AABB3();
         this._aabbDirty = true;
 
-        this._offset = math.vec3();
+        this._offset = null; // Allocated on first use
         this._colorizeUpdated = false;
         this._opacityUpdated = false;
 
@@ -617,7 +617,7 @@ export class SceneModelEntity {
      * @type {Number[]}
      */
     get offset() {
-        return this._offset;
+        return this._offset || (this._offset = math.vec3());
     }
 
     /**
@@ -628,6 +628,7 @@ export class SceneModelEntity {
      * @type {Number[]}
      */
     set offset(offset) {
+        this._offset ||= math.vec3();
         if (offset) {
             this._offset[0] = offset[0];
             this._offset[1] = offset[1];
