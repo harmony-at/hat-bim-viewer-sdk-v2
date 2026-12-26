@@ -320,8 +320,8 @@ class Viewer {
     _renderSnapshotToCanvas(params) {
         const resize = (params.width !== undefined && params.height !== undefined);
         const canvas = this.scene.canvas.canvas;
-        const saveWidth  = canvas.clientWidth;
-        const saveHeight = canvas.clientHeight;
+        const saveWidth  = canvas.width; // The drawing buffer, which need not be the CSS size (see Canvas#resolutionScale)
+        const saveHeight = canvas.height;
         const excludeGizmos = !params.includeGizmos;
 
         if (resize) {

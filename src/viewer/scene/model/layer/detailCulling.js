@@ -1,4 +1,5 @@
-// While the camera moves, objects that would cover only a few pixels are left out of the color pass.
+// Objects that would cover only a few pixels are left out of the color pass: more of them while the camera moves,
+// only the tiniest ones while it rests.
 
 /** Size of an object, as the diagonal of its box. */
 export const detailSize = aabb => Math.hypot(aabb[3] - aabb[0], aabb[4] - aabb[1], aabb[5] - aabb[2]);
@@ -49,8 +50,8 @@ function prefixCounter(sortedSizes, ends) {
  * @param indices All the blocks, concatenated in object order.
  * @param {number[]} sizes Size of each object.
  * @param {number[]} counts Number of indices of each object.
- * @returns {{indices, countAbove: function(number): number}} The reordered array, and how many of its leading
- * indices belong to objects at least as big as a given size.
+ * @returns {{indices, offsets: Uint32Array, countAbove: function(number): number}} The reordered array, where each
+ * object's block now starts, and how many leading indices belong to objects at least as big as a given size.
  */
 export function sortByDetailSize(indices, sizes, counts) {
     const starts = new Uint32Array(sizes.length);
@@ -61,13 +62,15 @@ export function sortByDetailSize(indices, sizes, counts) {
     const sorted = new indices.constructor(indices.length);
     const sortedSizes = new Float32Array(sizes.length);
     const ends = new Uint32Array(sizes.length);
+    const offsets = new Uint32Array(sizes.length);
     let end = 0;
     for (let i = 0; i < order.length; i++) {
         const object = order[i];
         sorted.set(indices.subarray(starts[object], starts[object] + counts[object]), end);
+        offsets[object] = end;
         end += counts[object];
         sortedSizes[i] = sizes[object];
         ends[i] = end;
     }
-    return {indices: sorted, countAbove: prefixCounter(sortedSizes, ends)};
+    return {indices: sorted, offsets, countAbove: prefixCounter(sortedSizes, ends)};
 }

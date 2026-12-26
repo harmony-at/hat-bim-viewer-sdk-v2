@@ -601,14 +601,17 @@ export class Layer {
             const pass = renderOpaque ? RENDER_PASSES.COLOR_OPAQUE : RENDER_PASSES.COLOR_TRANSPARENT;
             const scene = this.model.scene;
             this._navigationColor = (this.model._loadingLOD || scene._fastNavigation) && !scene._measuring && !scene.viewer._snapshotBegun;
-            this._minDetailSize = this._navigationColor && scene._fastNavigation && scene._minDetailPixels
-                ? minDetailSize(scene.camera, scene.canvas.canvas, scene._minDetailPixels, this.getAABB())
-                : 0;
+            // At rest only the tiniest objects are left out, and never from measurements or snapshots
+            const pixels = scene._fastNavigation
+                ? (this._navigationColor && scene._minDetailPixels)
+                : (this.model._navigationLOD && !scene._measuring && !scene.viewer._snapshotBegun && scene._minDetailPixelsAtRest);
+            this._minDetailSize = pixels ? minDetailSize(scene.camera, scene.canvas.canvas, pixels, this.getAABB()) : 0;
             // Nothing here would be more than a few pixels, so do not even bind the program
             if (!(this._maxDetailSize > 0 && this._maxDetailSize < this._minDetailSize)) {
                 this.__drawLayer(renderFlags, frameCtx, renderer, pass);
             }
             this._navigationColor = false;
+            this._minDetailSize = 0; // Selection, highlighting and picking draw everything
         }
     }
 

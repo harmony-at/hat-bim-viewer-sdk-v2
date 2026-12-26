@@ -955,10 +955,7 @@ export class TreeViewPlugin extends Plugin {
         this._rootElement = rootNode;
         this._containerElement.appendChild(rootNode);
 
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-
-        for (let objectId in rootMetaObjects) {
-            const rootMetaObject = rootMetaObjects[objectId];
+        for (const rootMetaObject of this._getRootMetaObjects()) {
             const metaObjectType = rootMetaObject.type;
             const metaObjectName = rootMetaObject.name;
             const rootName = ((metaObjectName && metaObjectName !== ""
@@ -970,6 +967,16 @@ export class TreeViewPlugin extends Plugin {
         }
     }
 
+
+    /**
+     * Root objects in the order their models were added to this tree. The MetaScene keeps them in the order their
+     * metadata arrived, which is not the order of the models when several are loaded at once.
+     */
+    _getRootMetaObjects() {
+        const order = new Map(Object.keys(this._metaModels).map((modelId, index) => [modelId, index]));
+        const position = metaObject => Math.min(order.size, ...(metaObject.metaModels || []).map(metaModel => order.get(metaModel.id) ?? order.size));
+        return Object.values(this._viewer.metaScene.rootMetaObjects).sort((a, b) => position(a) - position(b));
+    }
 
     _findEmptyNodes() {
         const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
@@ -999,9 +1006,8 @@ export class TreeViewPlugin extends Plugin {
     }
 
     _createStoreysNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createStoreysNodes2(rootMetaObjects[id], null, null, null, null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createStoreysNodes2(rootMetaObject, null, null, null, null);
         }
     }
 
@@ -1123,9 +1129,8 @@ export class TreeViewPlugin extends Plugin {
     }
 
     _createTypesNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createTypesNodes2(rootMetaObjects[id], null, null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createTypesNodes2(rootMetaObject, null, null);
         }
     }
 
@@ -1205,9 +1210,8 @@ export class TreeViewPlugin extends Plugin {
     }
 
     _createContainmentNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createContainmentNodes2(rootMetaObjects[id], null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createContainmentNodes2(rootMetaObject, null);
         }
     }
 

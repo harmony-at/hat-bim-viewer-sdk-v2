@@ -1657,7 +1657,8 @@ const Renderer = function (scene, options) {
             }
 
             const camera = scene.camera;
-            const snapRadiusInPixels = snapRadius || 30;
+            // The radius is meant in CSS pixels: keep the same reach on screen when the canvas is drawn sharper
+            const snapRadiusInPixels = Math.round((snapRadius || 30) * scene.canvas.resolutionScale);
             const viewMatrix = (canvasPos
                                 ? camera.viewMatrix
                                 : math.lookAtMat4v(

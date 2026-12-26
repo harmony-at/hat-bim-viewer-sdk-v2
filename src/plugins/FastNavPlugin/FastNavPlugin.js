@@ -110,6 +110,9 @@ class FastNavPlugin extends Plugin {
      * @param {Number} [cfg.delayBeforeRestoreSeconds=0.5] Delay in seconds before restoring normal rendering after we stop interacting with the Viewer.
      * @param {Number} [cfg.minDetailPixels=0] While moving, leave out objects smaller than this many pixels, for large LOD
      * models only. 0 draws everything.
+     * @param {Number} [cfg.minMovingFps=0] When set, the canvas stays as sharp as at rest while the camera moves, and is
+     * only downscaled (first to CSS resolution, then as configured above) if frames come slower than this. 0 always
+     * downscales as configured above.
      * @param {Function} [cfg.onMoved] Optional callback function fired during moving mode, should return the callback function that will be fired when the interaction stops.
      */
     constructor(viewer, cfg = {}) {
@@ -124,7 +127,10 @@ class FastNavPlugin extends Plugin {
         this._scaleCanvasResolution = cfg.scaleCanvasResolution ?? false;
         this._defaultScaleCanvasResolutionFactor = cfg.defaultScaleCanvasResolutionFactor;
         this._scaleCanvasResolutionFactor = cfg.scaleCanvasResolutionFactor || 0.6;
+        this._maxMovingResolutionScale = cfg.maxMovingResolutionScale || 0;
         this._minDetailPixels = cfg.minDetailPixels || 0;
+        this._minMovingFps = cfg.minMovingFps || 0;
+        this.minDetailPixelsAtRest = cfg.minDetailPixelsAtRest;
         this._delayBeforeRestore = (cfg.delayBeforeRestore !== false);
         this._delayBeforeRestoreSeconds = cfg.delayBeforeRestoreSeconds || 0.5;
         this._onMoved = cfg.onMoved;
@@ -133,6 +139,20 @@ class FastNavPlugin extends Plugin {
         let timer = this._delayBeforeRestoreSeconds * 1000;
         let fastMode = false;
         let movedSinceTick = false;
+
+        // Adaptive moving resolution: levels[0] is the sharpest, levels[level] is in use
+        let levels = [];
+        let level = 0;
+        let frameTimes = [];
+        let settling = 0; // frames left out after a change of resolution, which reallocates the canvas
+        let retryIn = 0;
+        let retryDelay = 10000;
+
+        const setLevel = () => {
+            viewer.scene.canvas.resolutionScale = levels[level];
+            frameTimes = [];
+            settling = 2;
+        };
 
         const switchToLowQuality = () => {
             timer = (this._delayBeforeRestoreSeconds * 1000);
@@ -147,10 +167,26 @@ class FastNavPlugin extends Plugin {
                 const scaleCanvas = this._scaleCanvasResolution === "auto"
                     ? Object.values(viewer.scene.models).some(m => m._navigationLOD)
                     : this._scaleCanvasResolution;
+                // A canvas drawn sharper than CSS pixels at rest (high-DPI screens) need not stay that sharp in motion
+                const movingCap = this._maxMovingResolutionScale || Infinity;
+                let movingScale = this._originalCanvasResolutionScale;
                 if (scaleCanvas) {
-                    viewer.scene.canvas.resolutionScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor);
+                    movingScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor, movingCap);
                 } else if (this._defaultScaleCanvasResolutionFactor) {
-                    viewer.scene.canvas.resolutionScale = this._defaultScaleCanvasResolutionFactor;
+                    movingScale = Math.min(this._defaultScaleCanvasResolutionFactor, movingCap);
+                } else if (this._originalCanvasResolutionScale > movingCap) {
+                    movingScale = movingCap;
+                }
+                if (this._minMovingFps) {
+                    const sharpest = Math.min(this._originalCanvasResolutionScale, movingCap);
+                    levels = [...new Set([sharpest, Math.min(sharpest, 1), Math.min(sharpest, movingScale)])];
+                    if (level > 0 && retryIn <= 0) {
+                        level--; // the last slowdown is a while ago: give the sharper picture another try
+                    }
+                    level = Math.min(level, levels.length - 1);
+                    setLevel();
+                } else if (movingScale !== this._originalCanvasResolutionScale) {
+                    viewer.scene.canvas.resolutionScale = movingScale;
                 }
                 if (this._onMoved) {
                     this._onStopped = this._onMoved();
@@ -182,8 +218,23 @@ class FastNavPlugin extends Plugin {
         this._onCameraMatrix = viewer.scene.camera.on("matrix", switchToLowQuality);
 
         this._onSceneTick = viewer.scene.on("tick", (tickEvent) => {
+            retryIn -= Math.min(tickEvent.deltaTime, 100);
             if (!fastMode) {
                 return;
+            }
+            if (movedSinceTick && this._minMovingFps && level < levels.length - 1) {
+                if (settling > 0) {
+                    settling--;
+                } else if (frameTimes.push(tickEvent.deltaTime) === 15) {
+                    const median = frameTimes.sort((a, b) => a - b)[7];
+                    frameTimes = [];
+                    if (median > 1000 / this._minMovingFps) {
+                        level++;
+                        setLevel();
+                        retryIn = retryDelay;
+                        retryDelay *= 2; // a machine that keeps being too slow is asked less and less often
+                    }
+                }
             }
             // deltaTime includes the time spent rendering. On a heavy model a single frame can outlast the whole delay,
             // which would restore full quality in the middle of an interaction and resize the canvas on every frame.
@@ -196,6 +247,21 @@ class FastNavPlugin extends Plugin {
                 switchToHighQuality();
             }
         });
+    }
+
+    /**
+     * Sets the size in pixels below which objects of large (navigation LOD) models are left out while the camera
+     * rests, 0 to draw everything. Selected and highlighted objects, picking and snapshots are not affected.
+     *
+     * @param {Number} minDetailPixelsAtRest
+     */
+    set minDetailPixelsAtRest(minDetailPixelsAtRest) {
+        this.viewer.scene._minDetailPixelsAtRest = minDetailPixelsAtRest || 0;
+        this.viewer.scene.glRedraw();
+    }
+
+    get minDetailPixelsAtRest() {
+        return this.viewer.scene._minDetailPixelsAtRest || 0;
     }
 
     /**
@@ -475,6 +541,7 @@ class FastNavPlugin extends Plugin {
      */
     destroy() {
         this.viewer.scene._fastNavigation = false;
+        this.viewer.scene._minDetailPixelsAtRest = 0;
         this.viewer.scene.camera.off(this._onCameraMatrix);
         this.viewer.scene.canvas.off(this._onCanvasBoundary);
         this.viewer.scene.input.off(this._onSceneMouseDown);

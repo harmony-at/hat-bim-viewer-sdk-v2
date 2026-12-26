@@ -493,9 +493,19 @@ export class VBOLayer extends Layer {
                                                         ? new IndexArray(geometry.edgeIndices)
                                                         : buffer.edgeIndices.compileBuffer(BatchIndexArray));
 
-        const indices = (instancing
-                         ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
-                         : buffer.indices.compileBuffer(BatchIndexArray));
+        let indices = (instancing
+                       ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
+                       : buffer.indices.compileBuffer(BatchIndexArray));
+        // Large models: biggest objects first, so that the tiniest can be left out of the draw call
+        let surfaceCountAbove = null;
+        if (! instancing && buffer.navigationIndices && this._navigationSizes.length === portions.length) {
+            const bySize = sortByDetailSize(indices, this._navigationSizes, portions.map(portion => portion.numIndices));
+            for (let i = 0; i < portions.length; ++i) {
+                portions[i].indicesBaseIndex = bySize.offsets[i]; // readGeometryData() reads an object from here
+            }
+            indices = bySize.indices;
+            surfaceCountAbove = bySize.countAbove;
+        }
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
         const detail = ! instancing && buffer.navigationIndices && buffer.navigationIndices.length() < indices.length
             ? sortByDetailSize(buffer.navigationIndices.compileBuffer(BatchIndexArray), this._navigationSizes, this._navigationCounts)
@@ -856,6 +866,7 @@ export class VBOLayer extends Layer {
                                     !!normalsBuf,
                                     (programVariables) => makeVBORenderingAttributes(programVariables, instancing && { hasModelNormalMat: !!modelNormalMatrixColBufs }, scene.entityOffsetsEnabled)),
             drawCalls: (function() {
+                const surfaceBuf = indicesBuf;
                 const drawCallCache = { };
                 let drawMinDetailSize = 0;
                 const makeDrawer = (subGeometry) => (attributesHash, layerTypeInputs, viewState) => {
@@ -917,8 +928,8 @@ export class VBOLayer extends Layer {
                                     if (instancing) {
                                         gl.drawElementsInstanced(mode, count, type, 0, portions.length);
                                     } else {
-                                        const partial = drawMinDetailSize && countAbove && indicesBuf === navigationBuf;
-                                        gl.drawElements(mode, partial ? countAbove(drawMinDetailSize) : count, type, 0);
+                                        const bySize = indicesBuf === navigationBuf ? countAbove : indicesBuf === surfaceBuf && surfaceCountAbove;
+                                        gl.drawElements(mode, drawMinDetailSize && bySize ? bySize(drawMinDetailSize) : count, type, 0);
                                     }
                                 };
                             };

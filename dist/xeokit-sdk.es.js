@@ -1,11 +1,11 @@
 /**
- * xeokit-sdk v2.6.121
- *  Commit: f951cd9e63b35509e69a69b090a91a1ece80e2e5
- *  Built: 2026-12-22T10:28:33.313Z
+ * xeokit-sdk v2.6.122
+ *  Commit: 98dcae6a8452b4e5318a8418f0ef8cdcfff7a0e6
+ *  Built: 2026-12-26T07:51:38.562Z
  */
 
 if (typeof window !== 'undefined') {
-    window.__XEOKIT__ = { version: '2.6.121', commit: 'f951cd9e63b35509e69a69b090a91a1ece80e2e5', built: '2026-12-22T10:28:33.313Z' };
+    window.__XEOKIT__ = { version: '2.6.122', commit: '98dcae6a8452b4e5318a8418f0ef8cdcfff7a0e6', built: '2026-12-26T07:51:38.562Z' };
 }
 
 /** @private */
@@ -31130,8 +31130,6 @@ class SceneModelMesh {
         this.obb = null;
 
         this._aabbLocal = null;
-        this._aabbWorld = math.AABB3();
-        this._aabbWorldDirty = false;
 
         /**
          * @private
@@ -31144,7 +31142,7 @@ class SceneModelMesh {
         this.portionId = portionId;
 
         this._color = new Uint8Array([color[0], color[1], color[2], opacity]); // [0..255]
-        this._colorize = new Uint8Array([color[0], color[1], color[2], opacity]); // [0..255]
+        this._colorize = this._color; // Shared until the two diverge, see _ownColorize()
         this._colorizing = false;
         this._transparent = (opacity < 255);
 
@@ -31175,7 +31173,6 @@ class SceneModelMesh {
     }
 
     _sceneModelDirty() {
-        this._aabbWorldDirty = true;
         this.layer.aabbChanged();
     }
 
@@ -31214,7 +31211,15 @@ class SceneModelMesh {
         this.layer.setVisible(this.portionId, entityFlags, this._transparent);
     }
 
+    // Most meshes are never recolored, so they do not carry a second color array until they are.
+    _ownColorize() {
+        if (this._colorize === this._color) {
+            this._colorize = new Uint8Array(this._color);
+        }
+    }
+
     _setColor(color) {
+        this._ownColorize();
         this._color[0] = color[0];
         this._color[1] = color[1];
         this._color[2] = color[2];
@@ -31226,6 +31231,7 @@ class SceneModelMesh {
     _setColorize(colorize) {
         const setOpacity = false;
         if (colorize) {
+            this._ownColorize();
             this._colorize[0] = colorize[0];
             this._colorize[1] = colorize[1];
             this._colorize[2] = colorize[2];
@@ -31428,37 +31434,38 @@ class SceneModelMesh {
     /**
      * @private
      */
-    set aabb(aabb) { // Called by SceneModel
-        this._aabbLocal = aabb;
-        if (this.origin) {
-            this._aabbLocal = aabb.slice(0);
-            const origin = this.origin;
-            this._aabbLocal[0] += origin[0];
-            this._aabbLocal[1] += origin[1];
-            this._aabbLocal[2] += origin[2];
-            this._aabbLocal[3] += origin[0];
-            this._aabbLocal[4] += origin[1];
-            this._aabbLocal[5] += origin[2];
-        }
+    set aabb(aabb) { // Called by SceneModel. Relative to this.origin.
+        // A plain array takes about half the memory of a typed one, and there is one per mesh
+        this._aabbLocal = [aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5]];
     }
 
     /**
+     * World-space AABB, computed on each call. SceneModelEntity and Layer cache the boxes they build from it,
+     * so a copy per mesh would only take memory.
+     *
      * @private
      */
     get aabb() { // called by SceneModelEntity
-        if (this._aabbWorldDirty) {
-            math.AABB3ToOBB3(this._aabbLocal, tempOBB3$1);
-            if (this.transform) {
-                math.transformOBB3(this.transform.worldMatrix, tempOBB3$1, tempOBB3b);
-                math.transformOBB3(this.model.worldMatrix, tempOBB3b, tempOBB3c);
-                math.OBB3ToAABB3(tempOBB3c, this._aabbWorld);
-            } else {
-                math.transformOBB3(this.model.worldMatrix, tempOBB3$1, tempOBB3b);
-                math.OBB3ToAABB3(tempOBB3b, this._aabbWorld);
-            }
-            this._aabbWorldDirty = false;
+        const aabb = math.AABB3(this._aabbLocal);
+        const origin = this.origin;
+        if (origin) {
+            aabb[0] += origin[0];
+            aabb[1] += origin[1];
+            aabb[2] += origin[2];
+            aabb[3] += origin[0];
+            aabb[4] += origin[1];
+            aabb[5] += origin[2];
         }
-        return this._aabbWorld;
+        math.AABB3ToOBB3(aabb, tempOBB3$1);
+        if (this.transform) {
+            math.transformOBB3(this.transform.worldMatrix, tempOBB3$1, tempOBB3b);
+            math.transformOBB3(this.model.worldMatrix, tempOBB3b, tempOBB3c);
+            math.OBB3ToAABB3(tempOBB3c, aabb);
+        } else {
+            math.transformOBB3(this.model.worldMatrix, tempOBB3$1, tempOBB3b);
+            math.OBB3ToAABB3(tempOBB3b, aabb);
+        }
+        return aabb;
     }
 
     /**
@@ -31490,6 +31497,83 @@ const ENTITY_FLAGS = {
     BACKFACES: 1 << 12,
     TRANSPARENT: 1 << 13
 };
+
+// Objects that would cover only a few pixels are left out of the color pass: more of them while the camera moves,
+// only the tiniest ones while it rests.
+
+/** Size of an object, as the diagonal of its box. */
+const detailSize = aabb => Math.hypot(aabb[3] - aabb[0], aabb[4] - aabb[1], aabb[5] - aabb[2]);
+
+/**
+ * The smallest size worth drawing for things inside the given box, or 0 to draw everything.
+ * Uses the nearest point of the box, so nothing is dropped that could be close to the camera.
+ */
+function minDetailSize(camera, canvas, pixels, aabb) {
+    const {clientWidth, clientHeight} = canvas;
+    if (!pixels || !clientWidth || !clientHeight) {
+        return 0;
+    }
+    if (camera.projection === "ortho") {
+        return pixels * camera.ortho.scale / Math.max(clientWidth, clientHeight);
+    }
+    if (camera.projection !== "perspective") {
+        return 0;
+    }
+    const eye = camera.eye;
+    const distance = Math.hypot(
+        Math.max(aabb[0] - eye[0], 0, eye[0] - aabb[3]),
+        Math.max(aabb[1] - eye[1], 0, eye[1] - aabb[4]),
+        Math.max(aabb[2] - eye[2], 0, eye[2] - aabb[5]));
+    return pixels * 2 * distance * Math.tan(camera.perspective.fov * Math.PI / 360) / Math.min(clientWidth, clientHeight);
+}
+
+// A function of its own, so that the closure cannot keep the index arrays alive after they are uploaded
+function prefixCounter(sortedSizes, ends) {
+    return minSize => {
+        let low = 0, high = sortedSizes.length;
+        while (low < high) {
+            const mid = (low + high) >> 1;
+            if (sortedSizes[mid] >= minSize) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low ? ends[low - 1] : 0;
+    };
+}
+
+/**
+ * Reorders the per-object blocks of an index array, biggest objects first, so that drawing a prefix of it leaves
+ * out the smallest ones.
+ *
+ * @param indices All the blocks, concatenated in object order.
+ * @param {number[]} sizes Size of each object.
+ * @param {number[]} counts Number of indices of each object.
+ * @returns {{indices, offsets: Uint32Array, countAbove: function(number): number}} The reordered array, where each
+ * object's block now starts, and how many leading indices belong to objects at least as big as a given size.
+ */
+function sortByDetailSize(indices, sizes, counts) {
+    const starts = new Uint32Array(sizes.length);
+    for (let i = 1; i < sizes.length; i++) {
+        starts[i] = starts[i - 1] + counts[i - 1];
+    }
+    const order = Array.from(sizes.keys()).sort((a, b) => sizes[b] - sizes[a]);
+    const sorted = new indices.constructor(indices.length);
+    const sortedSizes = new Float32Array(sizes.length);
+    const ends = new Uint32Array(sizes.length);
+    const offsets = new Uint32Array(sizes.length);
+    let end = 0;
+    for (let i = 0; i < order.length; i++) {
+        const object = order[i];
+        sorted.set(indices.subarray(starts[object], starts[object] + counts[object]), end);
+        offsets[object] = end;
+        end += counts[object];
+        sortedSizes[i] = sizes[object];
+        ends[i] = end;
+    }
+    return {indices: sorted, offsets, countAbove: prefixCounter(sortedSizes, ends)};
+}
 
 const ColorProgram = function(programVariables, geometry, logarithmicDepthBufferEnabled, lightSetup, sao, primitive) {
     const vColor = programVariables.createVarying("vec4", "vColor", () => {
@@ -32245,7 +32329,8 @@ const getRenderers = (function() {
                                                 viewMatrix:       math.compareVec3(rtcOrigin, vec3zero) ? viewMatrix : createRTCViewMat(viewMatrix, rtcOrigin, tempMat4$2),
                                                 viewNormalMatrix: viewParams.viewNormalMatrix,
                                                 eye:              viewParams.eye,
-                                                navigation: layer._navigationColor
+                                                navigation: layer._navigationColor,
+                                                minDetailSize: layer._minDetailSize
                                             });
 
                                         if (incrementDrawState) {
@@ -32396,6 +32481,16 @@ class Layer {
         // The axis-aligned World-space boundary of this Layer's positions.
         this._aabb = math.collapseAABB3();
         this._aabbDirty = true;
+        this._maxDetailSize = 0; // Biggest object, see detailCulling.js
+        this._minDetailSize = 0; // Smallest object to draw in the current color pass
+    }
+
+    addDetailSize(aabb) {
+        const size = detailSize(aabb);
+        if (size > this._maxDetailSize) {
+            this._maxDetailSize = size;
+        }
+        return size;
     }
 
     finalize() {
@@ -32511,8 +32606,17 @@ class Layer {
             const pass = renderOpaque ? RENDER_PASSES.COLOR_OPAQUE : RENDER_PASSES.COLOR_TRANSPARENT;
             const scene = this.model.scene;
             this._navigationColor = (this.model._loadingLOD || scene._fastNavigation) && !scene._measuring && !scene.viewer._snapshotBegun;
-            this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            // At rest only the tiniest objects are left out, and never from measurements or snapshots
+            const pixels = scene._fastNavigation
+                ? (this._navigationColor && scene._minDetailPixels)
+                : (this.model._navigationLOD && !scene._measuring && !scene.viewer._snapshotBegun && scene._minDetailPixelsAtRest);
+            this._minDetailSize = pixels ? minDetailSize(scene.camera, scene.canvas.canvas, pixels, this.getAABB()) : 0;
+            // Nothing here would be more than a few pixels, so do not even bind the program
+            if (!(this._maxDetailSize > 0 && this._maxDetailSize < this._minDetailSize)) {
+                this.__drawLayer(renderFlags, frameCtx, renderer, pass);
+            }
             this._navigationColor = false;
+            this._minDetailSize = 0; // Selection, highlighting and picking draw everything
         }
     }
 
@@ -33169,6 +33273,7 @@ class DTXLayer extends Layer {
      * @returns {number} Portion ID
      */
     createPortion(mesh, portionCfg) {
+        this.addDetailSize(portionCfg.aabb);
         const buffer = this._buffer;
         //   const portionAABB = portionCfg.worldAABB;
         const subPortionIds = portionCfg.buckets.map((bucket, bucketIndex) => {
@@ -33671,8 +33776,10 @@ const makeDTXRenderingAttributes = function(programVariables, isTriangle) {
 
     return {
         clippableTest: (function() {
-            const vClippable = programVariables.createVarying("uint", "vClippable", () => "flags2.r", "flat");
-            return () => `${vClippable} > 0u`;
+            // A float, because an integer varying has to be "flat". Chrome on macOS (ANGLE Metal) emulates "flat" by
+            // rewriting the indices of every draw call, which held some 9 GB of GPU memory on a large project.
+            const vClippable = programVariables.createVarying("float", "vClippable", () => "float(flags2.r)");
+            return () => `${vClippable} > 0.5`;
         })(),
 
         geometryParameters: {
@@ -34172,13 +34279,18 @@ class VBOLayer extends Layer {
         const instancing = !! cfg.geometry;
 
         this._maxVerts = cfg.maxGeometryBatchSize;
+        this._maxIndices = cfg.maxIndexBatchSize ?? cfg.maxGeometryBatchSize * 3;
 
         const positionsDecodeMatrix = instancing ? cfg.geometry.positionsDecodeMatrix : cfg.positionsDecodeMatrix;
         this._positionsDecodeMatrix = positionsDecodeMatrix && math.mat4(positionsDecodeMatrix);
 
         this._cfgUvDecodeMatrix = cfg.uvDecodeMatrix && math.mat3(cfg.uvDecodeMatrix);
-        this._instancedGeometry = cfg.geometry;
+        this._instanced = instancing;
+        this._instancedGeometry = cfg.geometry; // Dropped once uploaded, see compilePortions()
         this._textureSet = cfg.textureSet;
+        // Per object, for the reduced index buffer drawn while moving
+        this._navigationSizes = [];
+        this._navigationCounts = [];
 
         this._modelAABB = (! instancing) && math.collapseAABB3(); // Model-space AABB
         this._portions = [ ];
@@ -34259,7 +34371,7 @@ class VBOLayer extends Layer {
      * @returns {Boolean} True if OK to create another portion.
      */
     canCreatePortion(lenPositions, lenIndices) {
-        return this._instancedGeometry || (((this._buffer.positions.length() + lenPositions) <= (this._maxVerts * 3)) && ((this._buffer.indices.length() + lenIndices) <= (this._maxVerts * 3)));
+        return this._instanced || (((this._buffer.positions.length() + lenPositions) <= (this._maxVerts * 3)) && ((this._buffer.indices.length() + lenIndices) <= this._maxIndices));
     }
 
     /**
@@ -34295,6 +34407,7 @@ class VBOLayer extends Layer {
         const instancedGeometry = this._instancedGeometry;
         const model             = this.model;
         const portionId         = this._portions.length;
+        this.addDetailSize(cfg.aabb);
         const primitive         = this.primitive;
         const useCompressed     = !! this._positionsDecodeMatrix;
         const scene = model.scene;
@@ -34363,7 +34476,12 @@ class VBOLayer extends Layer {
             const indices = cfg.indices;
             if (indices) {
                 buffer.indices.append(indices, 1, 1.0, vertsBaseIndex);
-                if (buffer.navigationIndices) buffer.navigationIndices.append(cfg.navigationIndices || indices, 1, 1, vertsBaseIndex);
+                if (buffer.navigationIndices) {
+                    const navigationIndices = cfg.navigationIndices || indices;
+                    buffer.navigationIndices.append(navigationIndices, 1, 1, vertsBaseIndex);
+                    this._navigationSizes.push(detailSize(cfg.aabb));
+                    this._navigationCounts.push(navigationIndices.length);
+                }
             }
 
             const normalsCompressed = cfg.normalsCompressed;
@@ -34549,18 +34667,34 @@ class VBOLayer extends Layer {
         }
         // WebGL2 reserves 0xffff for primitive restart.
         const IndexArray = model._navigationLOD && instancing && geometry.positionsCompressed.length / 3 <= 65535 ? Uint16Array : Uint32Array;
+        // A batch that stays within 16-bit range needs half the index memory
+        const BatchIndexArray = ! instancing && buffer.positions.length() / 3 <= 65535 ? Uint16Array : Uint32Array;
         const edgeIndicesBuf = maybeCreateIndicesBuffer(instancing
                                                         ? new IndexArray(geometry.edgeIndices)
-                                                        : buffer.edgeIndices.compileBuffer(Uint32Array));
+                                                        : buffer.edgeIndices.compileBuffer(BatchIndexArray));
 
-        const indices = (instancing
-                         ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
-                         : buffer.indices.compileBuffer(Uint32Array));
+        let indices = (instancing
+                       ? ((primitive !== "points") && geometry.indices && new IndexArray(geometry.indices))
+                       : buffer.indices.compileBuffer(BatchIndexArray));
+        // Large models: biggest objects first, so that the tiniest can be left out of the draw call
+        let surfaceCountAbove = null;
+        if (! instancing && buffer.navigationIndices && this._navigationSizes.length === portions.length) {
+            const bySize = sortByDetailSize(indices, this._navigationSizes, portions.map(portion => portion.numIndices));
+            for (let i = 0; i < portions.length; ++i) {
+                portions[i].indicesBaseIndex = bySize.offsets[i]; // readGeometryData() reads an object from here
+            }
+            indices = bySize.indices;
+            surfaceCountAbove = bySize.countAbove;
+        }
         const indicesBuf = indices && maybeCreateIndicesBuffer(indices);
+        const detail = ! instancing && buffer.navigationIndices && buffer.navigationIndices.length() < indices.length
+            ? sortByDetailSize(buffer.navigationIndices.compileBuffer(BatchIndexArray), this._navigationSizes, this._navigationCounts)
+            : null;
+        const countAbove = detail && detail.countAbove;
+        this._navigationSizes = this._navigationCounts = null;
         const navigationBuf = instancing
             ? geometry.navigationIndices && maybeCreateIndicesBuffer(new IndexArray(geometry.navigationIndices))
-            : buffer.navigationIndices && buffer.navigationIndices.length() < indices.length &&
-              maybeCreateIndicesBuffer(buffer.navigationIndices.compileBuffer(Uint32Array));
+            : detail && maybeCreateIndicesBuffer(detail.indices);
 
         const positions = (instancing
                            ? geometry.positionsCompressed
@@ -34619,6 +34753,9 @@ class VBOLayer extends Layer {
         // A Chrome test with Lyon[1-9].xkt models loaded simultaneously showed a decrease of 538MB to 143MB.
         Object.values(this._buffer).forEach(a => a._clearToOptimizeGC ? a._clearToOptimizeGC() : a.forEach(a => a._clearToOptimizeGC()));
         this._buffer = null;
+        // The GPU has its own copy now. Keeping this one costs hundreds of MB on large federations, so nothing
+        // below may capture instancedGeometry in a closure either.
+        this._instancedGeometry = null;
 
         scratchMemory.acquire();
         cleanups.push(() => scratchMemory.release());
@@ -34646,7 +34783,7 @@ class VBOLayer extends Layer {
             const firstFlag = portion.portionBase;
             const lenFlags  = portion.portionSize;
 
-            if (deferred && (! instancedGeometry)) {
+            if (deferred && (! instancing)) {
                 // Avoid zillions of individual WebGL bufferSubData calls - buffer them to apply in one shot
                 if (!deferredFlagValues) {
                     deferredFlagValues = new Float32Array(attributesCnt);
@@ -34909,7 +35046,9 @@ class VBOLayer extends Layer {
                                     !!normalsBuf,
                                     (programVariables) => makeVBORenderingAttributes(programVariables, instancing && { hasModelNormalMat: !!modelNormalMatrixColBufs }, scene.entityOffsetsEnabled)),
             drawCalls: (function() {
+                const surfaceBuf = indicesBuf;
                 const drawCallCache = { };
+                let drawMinDetailSize = 0;
                 const makeDrawer = (subGeometry) => (attributesHash, layerTypeInputs, viewState) => {
                     let offset = 0;
                     const mat4Size = 4 * 4;
@@ -34931,6 +35070,7 @@ class VBOLayer extends Layer {
                     const inputsCache = drawCallCache[attributesHash];
                     // Separate VAOs: never change the element buffer used for exact picking or snapshots.
                     const reduced = navigationBuf && viewState.navigation && !subGeometry;
+                    drawMinDetailSize = viewState.minDetailSize;
                     const cacheKey = subGeometry ? (subGeometry.vertices ? 0 : 1) : reduced ? 3 : 2;
                     if (! inputsCache[cacheKey]) {
                         const vao = gl.createVertexArray();
@@ -34968,7 +35108,8 @@ class VBOLayer extends Layer {
                                     if (instancing) {
                                         gl.drawElementsInstanced(mode, count, type, 0, portions.length);
                                     } else {
-                                        gl.drawElements(mode, count, type, 0);
+                                        const bySize = indicesBuf === navigationBuf ? countAbove : indicesBuf === surfaceBuf && surfaceCountAbove;
+                                        gl.drawElements(mode, drawMinDetailSize && bySize ? bySize(drawMinDetailSize) : count, type, 0);
                                     }
                                 };
                             };
@@ -36643,7 +36784,7 @@ class SceneModelEntity {
         this._aabb = math.AABB3();
         this._aabbDirty = true;
 
-        this._offset = math.vec3();
+        this._offset = null; // Allocated on first use
         this._colorizeUpdated = false;
         this._opacityUpdated = false;
 
@@ -37188,7 +37329,7 @@ class SceneModelEntity {
      * @type {Number[]}
      */
     get offset() {
-        return this._offset;
+        return this._offset || (this._offset = math.vec3());
     }
 
     /**
@@ -37199,6 +37340,7 @@ class SceneModelEntity {
      * @type {Number[]}
      */
     set offset(offset) {
+        this._offset ||= math.vec3();
         if (offset) {
             this._offset[0] = offset[0];
             this._offset[1] = offset[1];
@@ -40652,7 +40794,7 @@ class SceneModel extends Component {
         const mesh = new SceneModelMesh(this, cfg.id, cfg.color, cfg.opacity, cfg.transform, cfg.textureSet);
         const pickId = this.scene._renderer.getPickID(mesh);
         mesh.pickId = pickId;
-        mesh.origin = math.vec3(cfg.origin);
+        mesh.origin = this._sharedMeshOrigin(cfg.origin);
         mesh.layer = (cfg.type === DTX) ? this._getDTXLayer(cfg) : this._getVBOLayer(cfg.type === VBO_INSTANCED, cfg);
         mesh.aabb = cfg.aabb;
         cfg.pickColor = new Uint8Array([pickId & 0xFF, pickId >> 8 & 0xFF, pickId >> 16 & 0xFF, pickId >> 24 & 0xFF]); // Quantized pick color
@@ -40664,6 +40806,15 @@ class SceneModel extends Component {
         this._unusedMeshes[cfg.id] = mesh;
         this._meshList.push(mesh);
         return mesh;
+    }
+
+    // Consecutive meshes of one part have the same origin and share one array, which is never written to.
+    _sharedMeshOrigin(origin) {
+        const last = this._lastMeshOrigin;
+        if (last && origin && last[0] === origin[0] && last[1] === origin[1] && last[2] === origin[2]) {
+            return last;
+        }
+        return this._lastMeshOrigin = math.vec3(origin);
     }
 
     _getNumPrimitives(cfg) {
@@ -40778,7 +40929,10 @@ class SceneModel extends Component {
                 ...(instancing ? {
                     geometry: geometry,
                 } : {
-                    maxGeometryBatchSize: this._maxGeometryBatchSize,
+                    // Large LOD models batch their single-use geometry here. Keeping each batch within 16-bit
+                    // index range halves what is by far their largest GPU allocation.
+                    maxGeometryBatchSize: this._navigationLOD ? Math.min(this._maxGeometryBatchSize, 65535) : this._maxGeometryBatchSize,
+                    maxIndexBatchSize: this._maxGeometryBatchSize * 3,
                     positionsDecodeMatrix: cfg.positionsDecodeMatrix,  // Can be undefined
                     uvDecodeMatrix: cfg.uvDecodeMatrix, // Can be undefined
                 })
@@ -48803,7 +48957,8 @@ const Renderer$1 = function (scene, options) {
             }
 
             const camera = scene.camera;
-            const snapRadiusInPixels = snapRadius || 30;
+            // The radius is meant in CSS pixels: keep the same reach on screen when the canvas is drawn sharper
+            const snapRadiusInPixels = Math.round((snapRadius || 30) * scene.canvas.resolutionScale);
             const viewMatrix = (canvasPos
                                 ? camera.viewMatrix
                                 : math.lookAtMat4v(
@@ -63542,9 +63697,87 @@ class MetaModel {
             throw "MetaScene already finalized - can't re-finalize";
         }
 
-        // Re-link MetaScene's entire MetaObject parent/child hierarchy
+        const metaScene = this.metaScene;
+
+        // Relinking the whole MetaScene after every model is quadratic when loading many models.
+        // That is only needed after a MetaModel was destroyed, so otherwise link just this model.
+        if (metaScene._relinkAll) {
+            this._relinkScene();
+            metaScene._relinkAll = false;
+        } else {
+            this._linkObjects();
+        }
+
+        // Decompress properties
+
+        if (this.propertySets) {
+            for (let i = 0, len = this.propertySets.length; i < len; i++) {
+                const propertySet = this.propertySets[i];
+                this._decompressProperties(this._propertyLookup, propertySet.properties);
+            }
+        }
+
+
+        this._propertyLookup = [];
+
+        this.finalized = true;
+
+        this.metaScene.fire("metaModelCreated", this.id);
+    }
+
+    // Links this model's MetaObjects, plus any earlier ones still waiting for a parent or PropertySet.
+    _linkObjects() {
 
         const metaScene = this.metaScene;
+        const unresolved = metaScene._unresolved;
+
+        const link = (metaObject) => {
+            let resolved = true;
+            if (metaObject.propertySetIds) {
+                const propertySets = [];
+                for (let i = 0, len = metaObject.propertySetIds.length; i < len; i++) {
+                    const propertySet = metaScene.propertySets[metaObject.propertySetIds[i]];
+                    propertySets.push(propertySet);
+                    resolved = resolved && !!propertySet;
+                }
+                metaObject.propertySets = propertySets;
+            }
+            if (metaObject.parentId) {
+                const parentMetaObject = metaScene.metaObjects[metaObject.parentId];
+                if (!parentMetaObject) {
+                    resolved = false;
+                } else if (metaObject.parent !== parentMetaObject) {
+                    metaObject.parent = parentMetaObject;
+                    (parentMetaObject.children || (parentMetaObject.children = [])).push(metaObject);
+                }
+            }
+            if (resolved) {
+                unresolved.delete(metaObject);
+            } else {
+                unresolved.add(metaObject);
+            }
+        };
+
+        unresolved.forEach(link);
+
+        for (let objectId in this.metaObjects) {
+            const metaObject = this.metaObjects[objectId];
+            link(metaObject);
+            // The same object can be listed more than once, for example by several metadata files
+            if (metaObject.metaModels.indexOf(this) !== metaObject.metaModels.lastIndexOf(this)) {
+                metaObject.metaModels = [...new Set(metaObject.metaModels)];
+            }
+            const type = metaObject.type;
+            (metaScene.metaObjectsByType[type] || (metaScene.metaObjectsByType[type] = {}))[objectId] = metaObject;
+        }
+    }
+
+    // Re-links the MetaScene's entire MetaObject parent/child hierarchy
+    _relinkScene() {
+
+        const metaScene = this.metaScene;
+
+        metaScene._unresolved.clear();
 
         for (let objectId in metaScene.metaObjects) {
             const metaObject = metaScene.metaObjects[objectId];
@@ -63562,6 +63795,9 @@ class MetaModel {
                     const propertySetId = metaObject.propertySetIds[i];
                     const propertySet = metaScene.propertySets[propertySetId];
                     metaObject.propertySets.push(propertySet);
+                    if (!propertySet) {
+                        metaScene._unresolved.add(metaObject);
+                    }
                 }
             }
         }
@@ -63573,6 +63809,8 @@ class MetaModel {
                 if (parentMetaObject) {
                     metaObject.parent = parentMetaObject;
                     (parentMetaObject.children || (parentMetaObject.children = [])).push(metaObject);
+                } else {
+                    metaScene._unresolved.add(metaObject);
                 }
             }
         }
@@ -63600,22 +63838,6 @@ class MetaModel {
             const type = metaObject.type;
             (metaScene.metaObjectsByType[type] || (metaScene.metaObjectsByType[type] = {}))[objectId] = metaObject;
         }
-
-        // Decompress properties
-
-        if (this.propertySets) {
-            for (let i = 0, len = this.propertySets.length; i < len; i++) {
-                const propertySet = this.propertySets[i];
-                this._decompressProperties(this._propertyLookup, propertySet.properties);
-            }
-        }
-
-
-        this._propertyLookup = [];
-
-        this.finalized = true;
-
-        this.metaScene.fire("metaModelCreated", this.id);
     }
 
     /**
@@ -63797,6 +64019,12 @@ class MetaScene {
          */
         this.rootMetaObjects = {};
 
+        // Set when a MetaModel is destroyed, so the next MetaModel#finalize relinks everything
+        this._relinkAll = false;
+
+        // MetaObjects whose parent or PropertySet has not been loaded yet
+        this._unresolved = new Set();
+
         /**
          * Subscriptions to events sent with {@link fire}.
          * @private
@@ -63892,6 +64120,8 @@ class MetaScene {
         this.metaObjects = {};
         this.metaObjectsByType = {};
         this.rootMetaObjects = {};
+        this._relinkAll = false;
+        this._unresolved = new Set();
         this._eventSubs = {};
     }
 
@@ -63908,6 +64138,8 @@ class MetaScene {
         if (!metaModel) {
             return;
         }
+
+        this._relinkAll = true;
 
         // Remove global PropertySets
 
@@ -104422,8 +104654,8 @@ class Viewer {
     _renderSnapshotToCanvas(params) {
         const resize = (params.width !== undefined && params.height !== undefined);
         const canvas = this.scene.canvas.canvas;
-        const saveWidth  = canvas.clientWidth;
-        const saveHeight = canvas.clientHeight;
+        const saveWidth  = canvas.width; // The drawing buffer, which need not be the CSS size (see Canvas#resolutionScale)
+        const saveHeight = canvas.height;
         const excludeGizmos = !params.includeGizmos;
 
         if (resize) {
@@ -112261,6 +112493,11 @@ class FastNavPlugin extends Plugin {
      * @param {Number} [cfg.scaleCanvasResolutionFactor=0.6] The factor by which we downscale the canvas resolution whenever we interact with the Viewer.
      * @param {Boolean} [cfg.delayBeforeRestore=true] Whether to temporarily have a delay before restoring normal rendering after we stop interacting with the Viewer.
      * @param {Number} [cfg.delayBeforeRestoreSeconds=0.5] Delay in seconds before restoring normal rendering after we stop interacting with the Viewer.
+     * @param {Number} [cfg.minDetailPixels=0] While moving, leave out objects smaller than this many pixels, for large LOD
+     * models only. 0 draws everything.
+     * @param {Number} [cfg.minMovingFps=0] When set, the canvas stays as sharp as at rest while the camera moves, and is
+     * only downscaled (first to CSS resolution, then as configured above) if frames come slower than this. 0 always
+     * downscales as configured above.
      * @param {Function} [cfg.onMoved] Optional callback function fired during moving mode, should return the callback function that will be fired when the interaction stops.
      */
     constructor(viewer, cfg = {}) {
@@ -112275,6 +112512,10 @@ class FastNavPlugin extends Plugin {
         this._scaleCanvasResolution = cfg.scaleCanvasResolution ?? false;
         this._defaultScaleCanvasResolutionFactor = cfg.defaultScaleCanvasResolutionFactor;
         this._scaleCanvasResolutionFactor = cfg.scaleCanvasResolutionFactor || 0.6;
+        this._maxMovingResolutionScale = cfg.maxMovingResolutionScale || 0;
+        this._minDetailPixels = cfg.minDetailPixels || 0;
+        this._minMovingFps = cfg.minMovingFps || 0;
+        this.minDetailPixelsAtRest = cfg.minDetailPixelsAtRest;
         this._delayBeforeRestore = (cfg.delayBeforeRestore !== false);
         this._delayBeforeRestoreSeconds = cfg.delayBeforeRestoreSeconds || 0.5;
         this._onMoved = cfg.onMoved;
@@ -112282,9 +112523,25 @@ class FastNavPlugin extends Plugin {
 
         let timer = this._delayBeforeRestoreSeconds * 1000;
         let fastMode = false;
+        let movedSinceTick = false;
+
+        // Adaptive moving resolution: levels[0] is the sharpest, levels[level] is in use
+        let levels = [];
+        let level = 0;
+        let frameTimes = [];
+        let settling = 0; // frames left out after a change of resolution, which reallocates the canvas
+        let retryIn = 0;
+        let retryDelay = 10000;
+
+        const setLevel = () => {
+            viewer.scene.canvas.resolutionScale = levels[level];
+            frameTimes = [];
+            settling = 2;
+        };
 
         const switchToLowQuality = () => {
             timer = (this._delayBeforeRestoreSeconds * 1000);
+            movedSinceTick = true;
             if (!fastMode) {
                 viewer.scene._renderer.setColorTextureEnabled(!this._hideColorTexture);
                 viewer.scene._renderer.setPBREnabled(!this._hidePBR);
@@ -112295,15 +112552,33 @@ class FastNavPlugin extends Plugin {
                 const scaleCanvas = this._scaleCanvasResolution === "auto"
                     ? Object.values(viewer.scene.models).some(m => m._navigationLOD)
                     : this._scaleCanvasResolution;
+                // A canvas drawn sharper than CSS pixels at rest (high-DPI screens) need not stay that sharp in motion
+                const movingCap = this._maxMovingResolutionScale || Infinity;
+                let movingScale = this._originalCanvasResolutionScale;
                 if (scaleCanvas) {
-                    viewer.scene.canvas.resolutionScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor);
+                    movingScale = Math.min(this._originalCanvasResolutionScale, this._scaleCanvasResolutionFactor, movingCap);
                 } else if (this._defaultScaleCanvasResolutionFactor) {
-                    viewer.scene.canvas.resolutionScale = this._defaultScaleCanvasResolutionFactor;
+                    movingScale = Math.min(this._defaultScaleCanvasResolutionFactor, movingCap);
+                } else if (this._originalCanvasResolutionScale > movingCap) {
+                    movingScale = movingCap;
+                }
+                if (this._minMovingFps) {
+                    const sharpest = Math.min(this._originalCanvasResolutionScale, movingCap);
+                    levels = [...new Set([sharpest, Math.min(sharpest, 1), Math.min(sharpest, movingScale)])];
+                    if (level > 0 && retryIn <= 0) {
+                        level--; // the last slowdown is a while ago: give the sharper picture another try
+                    }
+                    level = Math.min(level, levels.length - 1);
+                    setLevel();
+                } else if (movingScale !== this._originalCanvasResolutionScale) {
+                    viewer.scene.canvas.resolutionScale = movingScale;
                 }
                 if (this._onMoved) {
                     this._onStopped = this._onMoved();
                 }
 
+                // Only large LOD models are slow enough to be worth leaving details out of
+                viewer.scene._minDetailPixels = Object.values(viewer.scene.models).some(m => m._navigationLOD) ? this._minDetailPixels : 0;
                 viewer.scene._fastNavigation = true;
                 fastMode = true;
             }
@@ -112320,6 +112595,7 @@ class FastNavPlugin extends Plugin {
                 this._onStopped();
             }
             viewer.scene._fastNavigation = false;
+            viewer.scene._minDetailPixels = 0;
             viewer.scene.glRedraw();
             fastMode = false;
         };
@@ -112327,14 +112603,64 @@ class FastNavPlugin extends Plugin {
         this._onCameraMatrix = viewer.scene.camera.on("matrix", switchToLowQuality);
 
         this._onSceneTick = viewer.scene.on("tick", (tickEvent) => {
+            retryIn -= Math.min(tickEvent.deltaTime, 100);
             if (!fastMode) {
                 return;
             }
-            timer -= tickEvent.deltaTime;
+            if (movedSinceTick && this._minMovingFps && level < levels.length - 1) {
+                if (settling > 0) {
+                    settling--;
+                } else if (frameTimes.push(tickEvent.deltaTime) === 15) {
+                    const median = frameTimes.sort((a, b) => a - b)[7];
+                    frameTimes = [];
+                    if (median > 1000 / this._minMovingFps) {
+                        level++;
+                        setLevel();
+                        retryIn = retryDelay;
+                        retryDelay *= 2; // a machine that keeps being too slow is asked less and less often
+                    }
+                }
+            }
+            // deltaTime includes the time spent rendering. On a heavy model a single frame can outlast the whole delay,
+            // which would restore full quality in the middle of an interaction and resize the canvas on every frame.
+            // So only time without camera movement counts, and no tick counts for more than a tenth of a second.
+            if (!movedSinceTick) {
+                timer -= Math.min(tickEvent.deltaTime, 100);
+            }
+            movedSinceTick = false;
             if ((!this._delayBeforeRestore) || timer <= 0) {
                 switchToHighQuality();
             }
         });
+    }
+
+    /**
+     * Sets the size in pixels below which objects of large (navigation LOD) models are left out while the camera
+     * rests, 0 to draw everything. Selected and highlighted objects, picking and snapshots are not affected.
+     *
+     * @param {Number} minDetailPixelsAtRest
+     */
+    set minDetailPixelsAtRest(minDetailPixelsAtRest) {
+        this.viewer.scene._minDetailPixelsAtRest = minDetailPixelsAtRest || 0;
+        this.viewer.scene.glRedraw();
+    }
+
+    get minDetailPixelsAtRest() {
+        return this.viewer.scene._minDetailPixelsAtRest || 0;
+    }
+
+    /**
+     * Sets the size in pixels below which objects are left out while moving, 0 to draw everything.
+     * Applies from the next movement on.
+     *
+     * @param {Number} minDetailPixels
+     */
+    set minDetailPixels(minDetailPixels) {
+        this._minDetailPixels = minDetailPixels || 0;
+    }
+
+    get minDetailPixels() {
+        return this._minDetailPixels;
     }
 
     /**
@@ -112596,6 +112922,7 @@ class FastNavPlugin extends Plugin {
      */
     destroy() {
         this.viewer.scene._fastNavigation = false;
+        this.viewer.scene._minDetailPixelsAtRest = 0;
         this.viewer.scene.camera.off(this._onCameraMatrix);
         this.viewer.scene.canvas.off(this._onCanvasBoundary);
         this.viewer.scene.input.off(this._onSceneMouseDown);
@@ -121233,8 +121560,34 @@ class TreeViewPlugin extends Plugin {
      * name. This option allows to override that name when it is not suitable as a display name.
      */
     addModel(modelId, options = {}) {
+        if (this._registerModel(modelId, options)) {
+            this._createNodes();
+        }
+    }
+
+    /**
+     * Adds several models to this tree view, rebuilding the tree only once.
+     *
+     * {@link TreeViewPlugin#addModel} rebuilds the whole tree on every call, so adding N models one at a time
+     * costs O(N) rebuilds of a growing tree. Models that are no longer in the {@link Scene} are skipped.
+     *
+     * @param {Array<{modelId: String, rootName: (String|undefined)}>} models Models to add.
+     */
+    addModels(models) {
+        let added = false;
+        for (const {modelId, rootName} of models) {
+            if (this.viewer.scene.models[modelId] && this._registerModel(modelId, {rootName})) {
+                added = true;
+            }
+        }
+        if (added) {
+            this._createNodes();
+        }
+    }
+
+    _registerModel(modelId, options) {
         if (!this._containerElement) {
-            return;
+            return false;
         }
         const model = this.viewer.scene.models[modelId];
         if (!model) {
@@ -121243,11 +121596,11 @@ class TreeViewPlugin extends Plugin {
         const metaModel = this.viewer.metaScene.metaModels[modelId];
         if (!metaModel) {
             this.error("MetaModel not found: " + modelId);
-            return;
+            return false;
         }
         if (this._metaModels[modelId]) {
             this.warn("Model already added: " + modelId);
-            return;
+            return false;
         }
         this._metaModels[modelId] = metaModel;
 
@@ -121258,7 +121611,7 @@ class TreeViewPlugin extends Plugin {
         model.on("destroyed", () => {
             this.removeModel(model.id);
         });
-        this._createNodes();
+        return true;
     }
 
     /**
@@ -121530,10 +121883,7 @@ class TreeViewPlugin extends Plugin {
         this._rootElement = rootNode;
         this._containerElement.appendChild(rootNode);
 
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-
-        for (let objectId in rootMetaObjects) {
-            const rootMetaObject = rootMetaObjects[objectId];
+        for (const rootMetaObject of this._getRootMetaObjects()) {
             const metaObjectType = rootMetaObject.type;
             const metaObjectName = rootMetaObject.name;
             const rootName = ((metaObjectName && metaObjectName !== ""
@@ -121545,6 +121895,16 @@ class TreeViewPlugin extends Plugin {
         }
     }
 
+
+    /**
+     * Root objects in the order their models were added to this tree. The MetaScene keeps them in the order their
+     * metadata arrived, which is not the order of the models when several are loaded at once.
+     */
+    _getRootMetaObjects() {
+        const order = new Map(Object.keys(this._metaModels).map((modelId, index) => [modelId, index]));
+        const position = metaObject => Math.min(order.size, ...(metaObject.metaModels || []).map(metaModel => order.get(metaModel.id) ?? order.size));
+        return Object.values(this._viewer.metaScene.rootMetaObjects).sort((a, b) => position(a) - position(b));
+    }
 
     _findEmptyNodes() {
         const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
@@ -121574,9 +121934,8 @@ class TreeViewPlugin extends Plugin {
     }
 
     _createStoreysNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createStoreysNodes2(rootMetaObjects[id], null, null, null, null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createStoreysNodes2(rootMetaObject, null, null, null, null);
         }
     }
 
@@ -121698,9 +122057,8 @@ class TreeViewPlugin extends Plugin {
     }
 
     _createTypesNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createTypesNodes2(rootMetaObjects[id], null, null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createTypesNodes2(rootMetaObject, null, null);
         }
     }
 
@@ -121780,9 +122138,8 @@ class TreeViewPlugin extends Plugin {
     }
 
     _createContainmentNodes() {
-        const rootMetaObjects = this._viewer.metaScene.rootMetaObjects;
-        for (let id in rootMetaObjects) {
-            this._createContainmentNodes2(rootMetaObjects[id], null);
+        for (const rootMetaObject of this._getRootMetaObjects()) {
+            this._createContainmentNodes2(rootMetaObject, null);
         }
     }
 
@@ -122603,7 +122960,7 @@ class XKTDefaultDataSource {
 }
 
 // Keep downloads bounded and ordered, even when the first response is the slowest.
-async function loadManifestParts({files, parts, ifc, request, metadata, parse, model, signal}) {
+async function loadManifestParts({files, parts, ifc, request, metadata, decode, parse, model, signal}) {
     const pending = [];
     const limit = ifc ? 4 : 1;
     const budget = 16 * 1024 * 1024;
@@ -122618,10 +122975,12 @@ async function loadManifestParts({files, parts, ifc, request, metadata, parse, m
             reserved += size;
             // A later request can fail before its turn. Observe it immediately.
             const entry = {size, ready: false};
-            entry.response = request(files[index]).then(buffer => {
+            entry.response = request(files[index]).then(async buffer => {
+                // Decoding runs ahead of parsing, alongside the other prefetched parts.
+                const decoded = decode && !signal.aborted ? await decode(buffer) : null;
                 entry.ready = true;
-                return {buffer};
-            }, error => ({error}));
+                return {buffer, decoded};
+            }).catch(error => ({error}));
             pending.push(entry);
         }
     }
@@ -122638,7 +122997,7 @@ async function loadManifestParts({files, parts, ifc, request, metadata, parse, m
         if ('error' in result) throw result.error;
         reserved -= size;
         if (ifc) fill();
-        await parse(result.buffer);
+        await parse(result.buffer, result.decoded);
         if (signal.aborted) return;
         bytes += result.buffer.byteLength;
         count++;
@@ -122652,6 +123011,108 @@ async function loadManifestParts({files, parts, ifc, request, metadata, parse, m
             }
             start = performance.now();
         }
+    }
+}
+
+// Giải nén XKT v12 (zipped) trong Web Worker bằng DecompressionStream của trình duyệt, để luồng
+// chính không bị chặn và nhiều part được giải nén song song. Trả về null khi môi trường không hỗ
+// trợ hoặc giải nén lỗi; bên gọi khi đó dùng lại pako như cũ.
+
+const IDLE_TIMEOUT = 10000;
+
+// Chạy trong Worker: tách các phần tử theo header XKT rồi giải nén từng phần.
+const workerSource = `
+const inflate = bytes => bytes.length === 0
+    ? Promise.resolve(new ArrayBuffer(0))
+    : new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+self.onmessage = async ({data: {id, buffer}}) => {
+    try {
+        const view = new DataView(buffer);
+        const count = view.getUint32(4, true);
+        const elements = [];
+        let offset = (count + 2) * 4;
+        for (let i = 0; i < count; i++) {
+            const size = view.getUint32((i + 2) * 4, true);
+            elements.push(inflate(new Uint8Array(buffer, offset, size)));
+            offset += size;
+        }
+        const buffers = await Promise.all(elements);
+        self.postMessage({id, buffers}, buffers);
+    } catch (e) {
+        self.postMessage({id, error: String(e && e.message || e)});
+    }
+};
+`;
+
+const jobs = new Map();
+let workers = [];
+let nextJob = 0;
+let nextWorker = 0;
+let idleTimer = null;
+let broken = false;
+
+function supported() {
+    return !broken && typeof Worker === "function" && typeof DecompressionStream === "function" && typeof Blob === "function";
+}
+
+function terminate() {
+    workers.forEach(worker => worker.terminate());
+    workers = [];
+    jobs.forEach(resolve => resolve(null));
+    jobs.clear();
+}
+
+function createWorkers() {
+    const count = Math.min(4, Math.max(1, (globalThis.navigator?.hardwareConcurrency || 4) - 2));
+    const url = URL.createObjectURL(new Blob([workerSource], {type: "text/javascript"}));
+    for (let i = 0; i < count; i++) {
+        const worker = new Worker(url);
+        worker.onmessage = ({data}) => {
+            const resolve = jobs.get(data.id);
+            if (!resolve) return;
+            jobs.delete(data.id);
+            resolve(data.error ? null : data.buffers);
+            scheduleIdle();
+        };
+        worker.onerror = () => { // Ví dụ CSP chặn worker dạng blob
+            broken = true;
+            terminate();
+        };
+        workers.push(worker);
+    }
+}
+
+function scheduleIdle() {
+    clearTimeout(idleTimer);
+    if (!jobs.size) idleTimer = setTimeout(terminate, IDLE_TIMEOUT);
+}
+
+function isZippedV12(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 8) return false;
+    const first = new DataView(buffer).getUint32(0, true);
+    return (first >>> 31) === 1 && (first & 0x7fffffff) === 12;
+}
+
+/**
+ * Giải nén một file XKT v12 ngoài luồng chính.
+ *
+ * @param {ArrayBuffer} buffer Nội dung file XKT.
+ * @returns {Promise<ArrayBuffer[]|null>} Các phần tử đã giải nén theo đúng thứ tự trong file, hoặc null.
+ */
+function inflateXKT(buffer) {
+    if (!supported() || !isZippedV12(buffer)) return Promise.resolve(null);
+    clearTimeout(idleTimer);
+    try {
+        if (!workers.length) createWorkers();
+        return new Promise(resolve => {
+            const id = nextJob++;
+            jobs.set(id, resolve);
+            workers[nextWorker++ % workers.length].postMessage({id, buffer});
+        });
+    } catch (e) {
+        broken = true;
+        terminate();
+        return Promise.resolve(null);
     }
 }
 
@@ -127021,42 +127482,52 @@ function extract(elements) {
     };
 }
 
-function inflate(deflatedData) {
+const pakoInflaters = {
+    buffer: array => (array.length === 0) ? [] : pako.inflate(array).buffer,
+    string: array => pako.inflate(array, {to: 'string'})
+};
 
-    function inflate(array, options) {
-        return (array.length === 0) ? [] : pako.inflate(array, options).buffer;
-    }
+// Used when the elements were already inflated off the main thread
+const preInflated = (() => {
+    const decoder = new TextDecoder();
+    return {
+        buffer: buffer => buffer,
+        string: buffer => decoder.decode(buffer)
+    };
+})();
+
+function inflate(deflatedData, {buffer: toBuffer, string: toString}) {
 
     return {
-        metadata: JSON.parse(pako.inflate(deflatedData.metadata, {to: 'string'})),
-        textureData: new Uint8Array(inflate(deflatedData.textureData)),  // <<----------------------------- ??? ZIPPing to blame?
-        eachTextureDataPortion: new Uint32Array(inflate(deflatedData.eachTextureDataPortion)),
-        eachTextureAttributes: new Uint16Array(inflate(deflatedData.eachTextureAttributes)),
-        positions: new Uint16Array(inflate(deflatedData.positions)),
-        normals: new Int8Array(inflate(deflatedData.normals)),
-        colors: new Uint8Array(inflate(deflatedData.colors)),
-        uvs: new Float32Array(inflate(deflatedData.uvs)),
-        indices: new Uint32Array(inflate(deflatedData.indices)),
-        edgeIndices: new Uint32Array(inflate(deflatedData.edgeIndices)),
-        eachTextureSetTextures: new Int32Array(inflate(deflatedData.eachTextureSetTextures)),
-        matrices: new Float32Array(inflate(deflatedData.matrices)),
-        reusedGeometriesDecodeMatrix: new Float32Array(inflate(deflatedData.reusedGeometriesDecodeMatrix)),
-        eachGeometryPrimitiveType: new Uint8Array(inflate(deflatedData.eachGeometryPrimitiveType)),
-        eachGeometryAxisLabel: JSON.parse(pako.inflate(deflatedData.eachGeometryAxisLabel, {to: 'string'})),
-        eachGeometryPositionsPortion: new Uint32Array(inflate(deflatedData.eachGeometryPositionsPortion)),
-        eachGeometryNormalsPortion: new Uint32Array(inflate(deflatedData.eachGeometryNormalsPortion)),
-        eachGeometryColorsPortion: new Uint32Array(inflate(deflatedData.eachGeometryColorsPortion)),
-        eachGeometryUVsPortion: new Uint32Array(inflate(deflatedData.eachGeometryUVsPortion)),
-        eachGeometryIndicesPortion: new Uint32Array(inflate(deflatedData.eachGeometryIndicesPortion)),
-        eachGeometryEdgeIndicesPortion: new Uint32Array(inflate(deflatedData.eachGeometryEdgeIndicesPortion)),
-        eachMeshGeometriesPortion: new Uint32Array(inflate(deflatedData.eachMeshGeometriesPortion)),
-        eachMeshMatricesPortion: new Uint32Array(inflate(deflatedData.eachMeshMatricesPortion)),
-        eachMeshTextureSet: new Int32Array(inflate(deflatedData.eachMeshTextureSet)), // Can be -1
-        eachMeshMaterialAttributes: new Uint8Array(inflate(deflatedData.eachMeshMaterialAttributes)),
-        eachEntityId: JSON.parse(pako.inflate(deflatedData.eachEntityId, {to: 'string'})),
-        eachEntityMeshesPortion: new Uint32Array(inflate(deflatedData.eachEntityMeshesPortion)),
-        eachTileAABB: new Float64Array(inflate(deflatedData.eachTileAABB)),
-        eachTileEntitiesPortion: new Uint32Array(inflate(deflatedData.eachTileEntitiesPortion)),
+        metadata: JSON.parse(toString(deflatedData.metadata)),
+        textureData: new Uint8Array(toBuffer(deflatedData.textureData)),  // <<----------------------------- ??? ZIPPing to blame?
+        eachTextureDataPortion: new Uint32Array(toBuffer(deflatedData.eachTextureDataPortion)),
+        eachTextureAttributes: new Uint16Array(toBuffer(deflatedData.eachTextureAttributes)),
+        positions: new Uint16Array(toBuffer(deflatedData.positions)),
+        normals: new Int8Array(toBuffer(deflatedData.normals)),
+        colors: new Uint8Array(toBuffer(deflatedData.colors)),
+        uvs: new Float32Array(toBuffer(deflatedData.uvs)),
+        indices: new Uint32Array(toBuffer(deflatedData.indices)),
+        edgeIndices: new Uint32Array(toBuffer(deflatedData.edgeIndices)),
+        eachTextureSetTextures: new Int32Array(toBuffer(deflatedData.eachTextureSetTextures)),
+        matrices: new Float32Array(toBuffer(deflatedData.matrices)),
+        reusedGeometriesDecodeMatrix: new Float32Array(toBuffer(deflatedData.reusedGeometriesDecodeMatrix)),
+        eachGeometryPrimitiveType: new Uint8Array(toBuffer(deflatedData.eachGeometryPrimitiveType)),
+        eachGeometryAxisLabel: JSON.parse(toString(deflatedData.eachGeometryAxisLabel)),
+        eachGeometryPositionsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryPositionsPortion)),
+        eachGeometryNormalsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryNormalsPortion)),
+        eachGeometryColorsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryColorsPortion)),
+        eachGeometryUVsPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryUVsPortion)),
+        eachGeometryIndicesPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryIndicesPortion)),
+        eachGeometryEdgeIndicesPortion: new Uint32Array(toBuffer(deflatedData.eachGeometryEdgeIndicesPortion)),
+        eachMeshGeometriesPortion: new Uint32Array(toBuffer(deflatedData.eachMeshGeometriesPortion)),
+        eachMeshMatricesPortion: new Uint32Array(toBuffer(deflatedData.eachMeshMatricesPortion)),
+        eachMeshTextureSet: new Int32Array(toBuffer(deflatedData.eachMeshTextureSet)), // Can be -1
+        eachMeshMaterialAttributes: new Uint8Array(toBuffer(deflatedData.eachMeshMaterialAttributes)),
+        eachEntityId: JSON.parse(toString(deflatedData.eachEntityId)),
+        eachEntityMeshesPortion: new Uint32Array(toBuffer(deflatedData.eachEntityMeshesPortion)),
+        eachTileAABB: new Float64Array(toBuffer(deflatedData.eachTileAABB)),
+        eachTileEntitiesPortion: new Uint32Array(toBuffer(deflatedData.eachTileEntitiesPortion)),
     };
 }
 
@@ -127710,7 +128181,11 @@ const ParserV12 = {
     },
     parse: function (viewer, options, elements, sceneModel, metaModel, manifestCtx) {
         const deflatedData = extract(elements);
-        const inflatedData = inflate(deflatedData);
+        const inflatedData = inflate(deflatedData, pakoInflaters);
+        load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx);
+    },
+    parseInflated: function (viewer, options, buffers, sceneModel, metaModel, manifestCtx) {
+        const inflatedData = inflate(extract(buffers), preInflated);
         load(viewer, options, inflatedData, sceneModel, metaModel, manifestCtx);
     }
 };
@@ -128864,7 +129339,8 @@ class XKTLoaderPlugin extends Plugin {
                         files: parts ? parts.map(p => p.src) : files, parts, ifc, model: sceneModel, signal,
                         metadata: loadMetadata(),
                         request: file => request("getXKT", baseDir + file),
-                        parse: buffer => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx)
+                        decode: inflateXKT,
+                        parse: (buffer, inflated) => this._parseModel(buffer, options, sceneModel, sources.length ? null : metaModel, manifestCtx, inflated)
                     });
                     if (signal.aborted) return;
                     if (sceneModel._loadingLOD) {
@@ -128895,7 +129371,7 @@ class XKTLoaderPlugin extends Plugin {
         }, error);
     }
 
-    async _parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx) {
+    async _parseModel(arrayBuffer, options, sceneModel, metaModel, manifestCtx, inflated) {
         if (sceneModel.destroyed) {
             return;
         }
@@ -128914,6 +129390,11 @@ class XKTLoaderPlugin extends Plugin {
 
         if (!zipped) {
             parser.parseArrayBuffer(this.viewer, options, arrayBuffer, sceneModel, metaModel, manifestCtx);
+            return;
+        }
+
+        if (inflated && parser.parseInflated) {
+            parser.parseInflated(this.viewer, options, inflated, sceneModel, metaModel, manifestCtx);
             return;
         }
 
