@@ -1,11 +1,11 @@
 /**
- * xeokit-sdk v2.6.122
- *  Commit: 98dcae6a8452b4e5318a8418f0ef8cdcfff7a0e6
- *  Built: 2026-12-26T07:51:38.562Z
+ * xeokit-sdk v2.6.123
+ *  Commit: 7dabc8f0d5a92372561d3873212966dae4cd7313
+ *  Built: 2026-12-27T07:49:31.565Z
  */
 
 if (typeof window !== 'undefined') {
-    window.__XEOKIT__ = { version: '2.6.122', commit: '98dcae6a8452b4e5318a8418f0ef8cdcfff7a0e6', built: '2026-12-26T07:51:38.562Z' };
+    window.__XEOKIT__ = { version: '2.6.123', commit: '7dabc8f0d5a92372561d3873212966dae4cd7313', built: '2026-12-27T07:49:31.565Z' };
 }
 
 'use strict';
